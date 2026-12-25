@@ -34,7 +34,8 @@ fn diagnostic(message: std::fmt::Arguments<'_>) {
 // The alternate screen without autowrap, so an overlong line can't scroll it, and
 // with the cursor hidden; then the way back to the user's screen.
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?7l\x1b[?25l";
-const LEAVE: &[u8] = b"\x1b[?25h\x1b[?7h\x1b[?1049l";
+// It also ends synchronized output, which a frame cut off by exiting left open.
+const LEAVE: &[u8] = b"\x1b[?2026l\x1b[?25h\x1b[?7h\x1b[?1049l";
 
 // Set once any of ENTER has been written; leaving a screen that was not entered
 // would move the user's cursor.
@@ -806,7 +807,9 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
             beat,
         };
         let lines = screen.render(columns, rows, color);
-        let mut text = lines.join("\r\n");
+        // Repaint in place: each line erases its own leftovers, and whatever a
+        // longer frame left below goes after the last one. Nothing is blanked first.
+        let mut text = lines.join("\x1b[K\r\n") + "\x1b[K\x1b[J";
         // Only the input screen shows the cursor. Writing its line last lets the
         // terminal place it after the typed text, whatever the character widths.
         if input.is_some()
@@ -818,8 +821,8 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
         // latest state, since it can end mid-escape or mid-UTF-8 character.
         if text != last && written == frame.len() {
             frame.clear();
-            // Draw from the top left over a cleared screen.
-            write!(frame, "\x1b[?25l\x1b[H\x1b[J{text}")?;
+            // Synchronized output shows the frame at once where supported.
+            write!(frame, "\x1b[?2026h\x1b[?25l\x1b[H{text}\x1b[?2026l")?;
             written = 0;
             last.clone_from(&text);
         }
@@ -828,6 +831,11 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
             if written > 0 && frame.starts_with(ENTER) {
                 ENTERED.store(true, Ordering::Relaxed);
             }
+        }
+        // A terminal may take a large frame in pieces (1 KiB on a macOS PTY):
+        // send the rest soon, not after the next input poll.
+        if written < frame.len() {
+            delay = delay.min(Duration::from_millis(5));
         }
         #[cfg(debug_assertions)]
         if status.loaded && std::env::var_os("GROOVY_DEBUG_PANIC").is_some() {

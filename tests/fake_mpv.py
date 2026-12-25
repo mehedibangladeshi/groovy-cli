@@ -148,7 +148,10 @@ for line in requests():
         observed.add(cmd[2])
     elif cmd[0] == 'get_property':
         index = int(cmd[1].split('/')[1])
-        emit(request_id=request['request_id'], error='success', data=f'Queued {index + 1}')
+        title = f'Queued {index + 1}'
+        if Path('long-titles').exists():
+            title += ' কবিতা তুমি স্বপ্নচারিনী হয়ে' * 4
+        emit(request_id=request['request_id'], error='success', data=title)
     elif cmd[0] == 'loadfile':
         if Path('reject').exists():
             emit(request_id=request.get('request_id'), error='command failed')

@@ -24,8 +24,12 @@ LOGO = ['▄▀▀ █▀▄ ▄▀▄ ▄▀▄ █ █ ▀▄▀', '▀▄█ 
 STUTTER = ['▆▃▇▅▄', '▂▆▃▇▁', '▁▃▁▂▁']
 # Alternate screen without autowrap and with the cursor hidden, and the way back.
 ENTER = b'\x1b[?1049h\x1b[?7l\x1b[?25l'
-LEAVE = b'\x1b[?25h\x1b[?7h\x1b[?1049l'
+LEAVE = b'\x1b[?2026l\x1b[?25h\x1b[?7h\x1b[?1049l'
 SHOW, HIDE = b'\x1b[?25h', b'\x1b[?25l'
+# A frame repaints in place inside synchronized output: home, every line ending in
+# erase-to-end-of-line, then erase-below only after the last one.
+BEGIN, END = b'\x1b[?2026h', b'\x1b[?2026l'
+FRAME = BEGIN + HIDE + b'\x1b[H'
 
 
 def claim_terminal():
@@ -131,9 +135,13 @@ class Terminal(unittest.TestCase):
         self.pending = self.pending.split(text.encode(), 1)[1]
 
     def frames(self, data=None):
-        text = bytes(self.output if data is None else data).decode('utf-8', 'ignore')
-        # A frame ends where the input line is redrawn or a mode changes.
-        return [re.split(r'\x1b\[(?:\d+;1H|\?)', f)[0] for f in text.split('\x1b[J')[1:]]
+        data = bytes(self.output if data is None else data)
+        return [self.content(f) for f in data.split(FRAME)[1:]]
+
+    def content(self, frame):
+        """A frame's lines, without what surrounds them."""
+        text = frame.split(b'\x1b[J')[0].replace(b'\x1b[K', b'')
+        return text.decode('utf-8', 'ignore')
 
     def shows(self, state, title='', right='', timeout=4):
         """Wait for a frame with state and right-hand text on line 1, title on line 2.
@@ -141,14 +149,14 @@ class Terminal(unittest.TestCase):
         The logo above the screen is not counted."""
         deadline = time.monotonic() + timeout
         while True:
-            parts = self.pending.split(b'\x1b[J')
+            parts = self.pending.split(FRAME)
             for i, part in enumerate(parts):
-                lines = part.decode('utf-8', 'ignore').split('\r\n')
+                lines = self.content(part).split('\r\n')
                 if lines[:2] == LOGO:
                     lines = lines[2:]
                 if (len(lines) > 2 and state in lines[0] and right in lines[0]
                         and title in lines[1]):
-                    self.pending = b'\x1b[J'.join(parts[i:])
+                    self.pending = FRAME.join(parts[i:])
                     return
             remaining = deadline - time.monotonic()
             if remaining <= 0 or self.cli.poll() is not None or not select.select(
@@ -374,7 +382,7 @@ class Terminal(unittest.TestCase):
         self.launch()
         self.read_for(1)
         self.assertTrue(self.output.startswith(ENTER), self.output[:40])
-        self.assertIn(b'\x1b[H\x1b[J', self.output)  # Drawn from the top left.
+        self.assertIn(FRAME, self.output)  # Drawn from the top left.
         self.assertNotIn(b'\x1b[?1049l', self.output)
         self.assertNotIn(SHOW, self.output)
         self.quit()
@@ -393,7 +401,7 @@ class Terminal(unittest.TestCase):
                 self.expect('File: abé')
                 self.read_for(0.3)
                 # The input line is written last, so the cursor ends after the text.
-                end = f'\x1b[{row};1H   File: abé'.encode() + SHOW
+                end = f'\x1b[{row};1H   File: abé'.encode() + SHOW + END
                 self.assertTrue(self.output.endswith(end), self.output[-80:])
                 self.send('\x1b')
                 self.expect('Ready')
@@ -409,7 +417,7 @@ class Terminal(unittest.TestCase):
             self.resize(*size)
             self.read_for(0.4)
             # Seen by polling and as an event, so possibly drawn twice.
-            self.assertIn(self.output.count(b'\x1b[H\x1b[J'), (1, 2), self.output)
+            self.assertIn(self.output.count(FRAME), (1, 2), self.output)
             self.assert_silent()
         self.quit()
 
@@ -1185,7 +1193,7 @@ class Terminal(unittest.TestCase):
         self.resize(20, 5)
         self.resize(200)
         self.read_for(0.5)
-        self.assertIn(b'\x1b[H\x1b[J', self.output)
+        self.assertIn(FRAME, self.output)
         self.assert_silent()
         # The session ends with its leader, so the terminal's modes can't be read back.
         self.send('q')
@@ -1251,6 +1259,58 @@ class Terminal(unittest.TestCase):
         asked = [cmd[1] for cmd in commands if cmd[0] == 'get_property']
         self.assertEqual(len(asked), len(set(asked)))  # Each row is asked once.
         self.assertLess(len(asked), 12)
+
+    def test_queue_navigation_repaints_without_blanking(self):
+        self.fake()
+        (self.root / 'list-12').touch()
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.shows('Playing', 'Link item 3', '3 of 12')
+        self.output.clear()
+        self.send('\t')
+        for key in ['\x1b[B'] * 6 + ['\x1b[A'] * 3:
+            self.send(key)
+            self.read_for(0.15)
+        self.send('\t')  # The shorter frame must erase the rows below it.
+        self.send(' ')
+        self.read_for(0.5)  # Paused: the last frame is complete.
+        data = bytes(self.output)
+        data = data[max(0, data.find(BEGIN)):]
+        line = rb'[^\x1b\r\n]*\x1b\[K'
+        frame = (re.escape(FRAME) + rb'(?=[^\x1b]*\S)(?:' + line + rb'\r\n)*' + line
+                 + rb'\x1b\[J' + re.escape(END))
+        self.assertRegex(data, rb'\A(?:' + frame + rb')+\Z')
+        self.assertGreaterEqual(data.count(FRAME), 8)
+        self.assert_silent()
+        self.quit()
+
+    def test_large_queue_frames_arrive_without_stalling(self):
+        # A macOS PTY takes 1 KiB at a time; the rest must not wait for a poll.
+        self.fake()
+        (self.root / 'list-12').touch()
+        (self.root / 'long-titles').touch()
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.shows('Playing', 'Link item 3', '3 of 12')
+        self.send('\t')
+        self.read_for(0.5)
+        self.output.clear()
+        chunks = []  # Where each read ends in the output, and when it arrived.
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if select.select([self.master], [], [], 0.2)[0]:
+                self.read_output()
+                chunks.append((len(self.output), time.monotonic()))
+
+        def arrived(offset):
+            return next(at for end, at in chunks if end > offset)
+
+        frames = list(re.finditer(re.escape(FRAME) + b'.*?' + re.escape(END), self.output, re.S))
+        self.assertTrue(frames)
+        self.assertGreater(min(len(f[0]) for f in frames), 1024)
+        took = sorted(arrived(f.end() - 1) - arrived(f.start()) for f in frames)
+        self.assertLess(took[len(took) // 2], 0.04, took)
+        self.quit()
 
     def test_local_queue_shows_file_names(self):
         self.fake()
