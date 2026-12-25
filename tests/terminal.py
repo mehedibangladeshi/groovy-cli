@@ -1,0 +1,1367 @@
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unittest
+from pathlib import Path
+
+CLI = sys.argv.pop(1)
+SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+# Inert header bytes, never decoded; the PTY uses only fake mpv.
+MP3_HEADER = b'ID3\x04' + bytes(8)
+LINK = 'https://media.example.test/watch?v=Fixture_001'
+LINK_TIMEOUT_ENV = 'GROOVY_DEBUG_LINK_TIMEOUT_MS'
+LOGO = ['▄▀▀ █▀▄ ▄▀▄ ▄▀▄ █ █ ▀▄▀', '▀▄█ █▀▄ ▀▄▀ ▀▄▀ ▀▄▀  █ ']
+STUTTER = ['▆▃▇▅▄', '▂▆▃▇▁', '▁▃▁▂▁']
+
+
+def claim_terminal():
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+def ignore_child_exit():
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+
+
+def fill_output(fd):
+    # Fill the owned PTY/pipe without reading from the corresponding peer.
+    for chunk in (b'x' * 4096, b'x'):
+        for _ in range(4096):
+            try:
+                os.write(fd, chunk)
+            except BlockingIOError:
+                break
+        else:
+            raise AssertionError('could not fill output')
+
+
+class Terminal(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.master, self.slave = pty.openpty()
+        self.addCleanup(self.close_terminal)
+        self.addCleanup(os.close, self.slave)
+        self.before = termios.tcgetattr(self.slave)
+        self.resize(200)
+        self.pending = b''
+        self.output = bytearray()
+        # Debug-build-only overrides for the CLI's link timeout (see src/mpv.rs).
+        self.extra_env = {}
+        # Never read or write the real user's config.
+        self.config = self.root / 'config'
+        self.marker = self.config / 'groovy-cli' / 'minimal'
+        self.home_env = {'HOME': str(self.root / 'home'),
+                         'XDG_CONFIG_HOME': str(self.config), 'GROOVY_MINIMAL': ''}
+
+    def resize(self, columns, rows=40):
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
+
+    def close_terminal(self):
+        if self.master is not None:
+            os.close(self.master)
+            self.master = None
+
+    def launch(self, controlling_terminal=False, stderr=None, *, before_exec=None, args=(), ready='q quit'):
+        env = dict(os.environ, **{'PATH': str(self.root), 'NO_COLOR': '1',
+                                  **self.home_env, **self.extra_env})
+        self.cli = subprocess.Popen(
+            [CLI, *args], cwd=self.root, env=env,
+            stdin=self.slave, stdout=self.slave,
+            stderr=self.slave if stderr is None else stderr,
+            start_new_session=True,
+            preexec_fn=claim_terminal if controlling_terminal else before_exec)
+        self.addCleanup(self.stop, self.cli)
+        self.expect(ready)
+
+    def stop(self, cli):
+        if cli.poll() is None:
+            try:
+                if self.master is not None:
+                    self.send('q')
+                cli.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                if cli.poll() is None:
+                    os.killpg(cli.pid, signal.SIGKILL)
+                    cli.wait(timeout=3)
+
+    def read_output(self):
+        chunk = os.read(self.master, 8192)
+        self.output.extend(chunk)
+        return chunk
+
+    def drain_output(self):
+        while select.select([self.master], [], [], 0)[0]:
+            self.read_output()
+
+    def read_for(self, seconds):
+        deadline = time.monotonic() + seconds
+        while (remaining := deadline - time.monotonic()) > 0:
+            if select.select([self.master], [], [], remaining)[0]:
+                self.read_output()
+
+    def spinner_frames(self):
+        text = self.output.decode('utf-8', 'ignore')
+        return {c for c in text if c in SPINNER}
+
+    def expect(self, text, timeout=4):
+        deadline = time.monotonic() + timeout
+        while text.encode() not in self.pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self.cli.poll() is not None or not select.select(
+                    [self.master], [], [], remaining)[0]:
+                self.fail(f'missing {text!r} in {self.pending!r}')
+            self.pending += self.read_output()
+        self.pending = self.pending.split(text.encode(), 1)[1]
+
+    def frames(self, data=None):
+        text = bytes(self.output if data is None else data).decode('utf-8', 'ignore')
+        return [re.sub(r'(\x1b\[\d+A)?\r$', '', f) for f in text.split('\x1b[J')[1:]]
+
+    def shows(self, state, title='', right='', timeout=4):
+        """Wait for a frame with state and right-hand text on line 1, title on line 2.
+
+        The logo above the screen is not counted."""
+        deadline = time.monotonic() + timeout
+        while True:
+            parts = self.pending.split(b'\x1b[J')
+            for i, part in enumerate(parts):
+                lines = part.decode('utf-8', 'ignore').split('\r\n')
+                if lines[:2] == LOGO:
+                    lines = lines[2:]
+                if (len(lines) > 2 and state in lines[0] and right in lines[0]
+                        and title in lines[1]):
+                    self.pending = b'\x1b[J'.join(parts[i:])
+                    return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self.cli.poll() is not None or not select.select(
+                    [self.master], [], [], remaining)[0]:
+                self.fail(f'no frame {state!r} {title!r} {right!r} in {self.pending[-600:]!r}')
+            self.pending += self.read_output()
+
+    def send(self, keys):
+        os.write(self.master, keys.encode())
+
+    def quit(self):
+        self.send('q')
+        self.assertEqual(self.cli.wait(timeout=3), 0)
+        self.assertEqual(termios.tcgetattr(self.slave), self.before)
+
+    def fake(self):
+        mpv = self.root / 'mpv'
+        script = Path(__file__).with_name('fake_mpv.py').read_text()
+        mpv.write_text(f'#!{sys.executable}\n{script}')
+        mpv.chmod(0o700)
+        # Links are only started when yt-dlp is installed.
+        self.tool('yt-dlp', '')
+
+    def tool(self, name, body):
+        path = self.root / name
+        path.write_text(f'#!{sys.executable}\n{body}')
+        path.chmod(0o700)
+        return str(path)
+
+    def fake_manager(self):
+        """Fake package manager (and sudo); returns the commands `y` should run."""
+        log = str(self.root / 'installs')
+        record = ('import json, os, sys\n'
+                  f'open({log!r}, "a").write(json.dumps(sys.argv) + "\\n")\n')
+        # Reads like sudo's password prompt, then "installs" whatever is staged.
+        manager = record + (
+            f'os.chdir({str(self.root)!r})\n'
+            'print("Password:", flush=True)\n'
+            'line = sys.stdin.readline()\n'
+            'open("typed", "w").write(json.dumps('
+            '[line, os.get_blocking(0), os.get_blocking(1)]))\n'
+            'if os.path.exists("fail"): sys.exit(1)\n'
+            'if os.path.exists("staged"): os.rename("staged", "mpv")\n')
+        if sys.platform == 'darwin':
+            return [[self.tool('brew', manager), 'install']]
+        self.tool('apt-get', 'raise SystemExit("apt-get must only be detected")')
+        command = [self.tool('apt', manager), 'install']
+        if os.geteuid() == 0:
+            return [command]
+        sudo = self.tool('sudo', record + 'os.execv(sys.argv[1], sys.argv[1:])\n')
+        return [[sudo, *command], command]
+
+    def arm(self):
+        self.send('i')
+        self.expect('Run it now?')
+        self.read_for(0.4)  # `y` only counts once the prompt has been up a while.
+
+    def confirm(self):
+        self.arm()
+        self.send('y')
+
+    def installs(self):
+        log = self.root / 'installs'
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def commands(self):
+        return [json.loads(line) for line in (self.root / 'commands').read_text().splitlines()]
+
+    def load(self, controlling_terminal=False, stderr=None, args=()):
+        self.fake()
+        (self.root / 'empty.mp3').touch()
+        self.launch(controlling_terminal, stderr, args=args)
+        self.send('lempty.mp3\r')
+
+    def playing(self, controlling_terminal=False, stderr=None):
+        self.load(controlling_terminal, stderr)
+        self.shows('Playing', 'Demo[2J')
+
+    def live_player(self):
+        pid = int((self.root / 'pid').read_text())
+        self.assertEqual(os.getpgid(pid), pid)
+        self.addCleanup(self.stop_test_player, pid)
+        return pid
+
+    def stop_test_player(self, pid, group=None):
+        # Failure fallback only. While the CLI is alive it still owns its
+        # children and their PIDs; after it exits, PIDs may be reused.
+        if self.cli.poll() is not None:
+            return
+        group = pid if group is None else group
+        try:
+            if os.getpgid(pid) == group:
+                os.killpg(group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def fake_extractor(self):
+        extractor = self.root / 'yt-dlp'
+        extractor.write_text(f'#!{sys.executable}\nimport time\ntime.sleep(60)\n')
+        extractor.chmod(0o700)
+
+    def live_extractor(self):
+        marker = self.root / 'extractor.pid'
+        deadline = time.monotonic() + 3
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(marker.exists(), 'fake mpv did not start the extractor')
+        player = self.live_player()
+        extractor = int(marker.read_text())
+        self.assertEqual(os.getpgid(extractor), player)
+        self.addCleanup(self.stop_test_player, extractor, player)
+        return player, extractor
+
+    def assert_extractor_exited(self, pid):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            # mpv's orphan is reaped asynchronously by the system.
+            time.sleep(0.02)
+        self.fail(f'extractor {pid} was not cleaned up')
+
+    def assert_exited(self, pid, *, terminal_survives=True, returncode=0):
+        code = self.cli.wait(timeout=3)
+        if terminal_survives:
+            self.assertEqual(code, returncode)
+        else:
+            self.assertGreaterEqual(code, 0)  # Not killed by the hangup signal.
+        # A zombie still has a PID until its parent reaps it.
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        if terminal_survives:
+            self.assertEqual(termios.tcgetattr(self.slave), self.before)
+
+    def test_keyboard_interrupt(self):
+        (self.root / 'linger-on-eof').touch()
+        self.playing()
+        pid = self.live_player()
+        self.send('\x03')
+        self.assert_exited(pid)
+
+    def test_sigint(self):
+        (self.root / 'linger-on-eof').touch()
+        self.playing()
+        pid = self.live_player()
+        self.cli.send_signal(signal.SIGINT)
+        self.assert_exited(pid)
+
+    def test_terminal_close(self):
+        (self.root / 'linger-on-eof').touch()
+        self.playing(controlling_terminal=True)
+        pid = self.live_player()
+        self.close_terminal()
+        self.assert_exited(pid, terminal_survives=False)
+
+    def hang_up(self):
+        self.close_terminal()
+        self.assertGreaterEqual(self.cli.wait(timeout=2), 0)
+
+    def test_hangup_without_sighup_while_idle(self):
+        self.launch()
+        self.read_for(1)  # Past the startup animation: nothing is being written.
+        self.hang_up()
+
+    def hangup_while(self, state):
+        (self.root / 'linger-on-eof').touch()
+        self.playing()
+        pid = self.live_player()
+        if state == 'Paused':
+            self.send(' ')
+            self.shows('Paused', 'Demo')
+            self.read_for(0.3)
+        self.hang_up()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_hangup_without_sighup_while_playing(self):
+        self.hangup_while('Playing')
+
+    def test_hangup_without_sighup_while_paused(self):
+        self.hangup_while('Paused')
+
+    def test_ipc_loss_with_mpv_alive(self):
+        self.playing()
+        pid = self.live_player()
+        (self.root / 'disconnect').touch()
+        self.assert_exited(pid, returncode=1)
+        self.assertTrue((self.root / 'disconnecting').exists())
+
+    def test_mpv_exits_first(self):
+        self.playing()
+        pid = self.live_player()
+        (self.root / 'exit-first').touch()
+        self.assert_exited(pid, returncode=1)
+        self.assertTrue((self.root / 'exiting').exists())
+
+    def test_interrupt_with_full_pty(self):
+        blocking = os.get_blocking(self.slave)
+        self.playing()
+        pid = self.live_player()
+        # An independent open lets the test fill the queue without changing
+        # any status flags shared by the CLI and its inherited slave fds.
+        flood = os.open(os.ttyname(self.slave), os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        self.addCleanup(os.close, flood)
+        fill_output(flood)
+        self.send('l\x03')  # Request a redraw, then interrupt without draining output.
+        self.assertEqual(self.cli.wait(timeout=3), 0)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertEqual(termios.tcgetattr(self.slave), self.before)
+        self.assertEqual(os.get_blocking(self.slave), blocking)
+        # Capture startup through teardown, without draining during shutdown.
+        self.drain_output()
+        self.assertNotIn(b'\x1b[?2004', self.output)
+
+    def test_nonterminal_stdout_is_rejected_before_playback(self):
+        self.fake()
+        (self.root / 'empty.mp3').touch()
+        target = self.root / 'stdout'
+        with target.open('wb') as redirected:
+            self.cli = subprocess.Popen(
+                [CLI], cwd=self.root,
+                env=dict(os.environ, **self.home_env, PATH=str(self.root)),
+                stdin=self.slave, stdout=redirected, stderr=self.slave,
+                start_new_session=True)
+            self.addCleanup(self.stop, self.cli)
+            self.send('lempty.mp3\r')
+            self.assertEqual(self.cli.wait(timeout=3), 1)
+        self.assertEqual(target.read_bytes(), b'')
+        self.assertFalse((self.root / 'pid').exists())
+        self.assertEqual(termios.tcgetattr(self.slave), self.before)
+        self.drain_output()
+        self.assertIn(b'output must be a terminal', self.output)
+
+    def test_ipc_loss_skips_nonterminal_stderr(self):
+        target = self.root / 'stderr'
+        with target.open('wb') as redirected:
+            self.playing(stderr=redirected)
+            pid = self.live_player()
+            (self.root / 'disconnect').touch()
+            self.assert_exited(pid, returncode=1)
+        self.assertEqual(target.read_bytes(), b'')
+
+    def test_ipc_loss_with_full_stderr_pipe(self):
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)
+        os.set_blocking(write_end, False)
+        fill_output(write_end)
+        os.set_blocking(write_end, True)
+        self.playing(stderr=write_end)
+        pid = self.live_player()
+        (self.root / 'disconnect').touch()
+        self.assert_exited(pid, returncode=1)
+        self.assertTrue(os.get_blocking(write_end))
+
+    def test_load_rejected(self):
+        (self.root / 'reject').touch()
+        self.load()
+        self.expect('Cannot load file; check audio format')
+        self.quit()
+
+    def test_oversize_frame(self):
+        (self.root / 'oversize').touch()
+        self.load()
+        self.expect('Lost mpv; retry file')
+        self.quit()
+
+    def test_load_timeout(self):
+        (self.root / 'stall').touch()
+        self.load()
+        self.shows('Loading', 'empty.mp3')
+        self.expect('Loading timed out; retry file', timeout=7)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.root / 'pid').read_text()), 0)
+        self.quit()
+
+    def test_replace(self):
+        self.playing()
+        pid = int((self.root / 'pid').read_text())
+        (self.root / 'next.mp3').touch()
+        self.send('lnext.mp3\r')
+        self.shows('Playing', 'next.mp3')
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.quit()
+
+    def test_unseekable(self):
+        (self.root / 'unseekable').touch()
+        self.playing()
+        self.expect('space pause')
+        self.send('\x1b[C\x1b[D ')
+        self.shows('Paused', 'Demo')
+        self.quit()
+        self.assertFalse(any(cmd[0] == 'seek' for cmd in self.commands()))
+
+    def test_seek(self):
+        self.playing()
+        self.send('\x1b[C')
+        self.expect('00:07')
+        self.send('\x1b[D')
+        self.expect('00:02')
+        self.quit()
+
+    def test_pause(self):
+        self.playing()
+        self.send('l qLnp\x1b[C\x1b[D')
+        self.expect('File:  qLnp')
+        self.send('\x1b')
+        self.shows('Playing', 'Demo')
+        self.send(' ')
+        self.shows('Paused', 'Demo')
+        self.send(' ')
+        self.shows('Playing', 'Demo')
+        self.quit()
+        self.assertEqual(self.commands().count(['cycle', 'pause']), 2)
+        self.assertFalse(any(cmd[0] == 'seek' for cmd in self.commands()))
+
+    def test_paste(self):
+        self.fake()
+        name = 'Q L np.mp3'
+        (self.root / name).touch()
+        self.launch()
+        self.send('l')
+        self.expect('File: ')
+        self.send(name)  # Native single-line paste arrives as ordinary input bytes.
+        self.expect(f'File: {name}')
+        self.send('\r')
+        self.shows('Playing', name)
+        self.quit()
+
+    def test_play(self):
+        self.fake()
+        name = '-q " $(false);.mp3'
+        path = self.root / name
+        path.touch()
+        self.launch()
+        self.send(f'l{name}\r')
+        self.shows('Playing', '')
+        info = path.stat()
+        self.assertEqual(json.loads((self.root / 'stdin').read_text()),
+                         [info.st_dev, info.st_ino, True])
+        self.shows('Playing', name)
+        self.expect('00:01')
+        self.expect('00:02')
+        self.shows('Playing', 'Demo[2J')
+        self.assertIn(['loadfile', 'fd://0', 'replace'], self.commands())
+        args = json.loads((self.root / 'args').read_text())
+        for flag in ['--input-terminal=no', '--no-config', '--load-scripts=no', '--ytdl=no', '--no-video',
+                     '--access-references=no', '--autoload-files=no', '--demuxer=lavf',
+                     '--demuxer-lavf-o=protocol_whitelist=none']:
+            self.assertIn(flag, args)
+        formats = next(a.split('=', 2)[2] for a in args
+                       if a.startswith('--demuxer-lavf-o-append=format_whitelist='))
+        self.assertTrue({'mp3', 'matroska', 'webm'}.issubset(formats.split(',')))
+        self.assertTrue({'hls', 'concat', 'dash'}.isdisjoint(formats.split(',')))
+        endpoint = next(a.split('=', 1)[1] for a in args if a.startswith('--input-ipc-server='))
+        directory = Path(endpoint).parent
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        pid = int((self.root / 'pid').read_text())
+        self.quit()
+        self.assertFalse(directory.exists())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_cancel(self):
+        self.fake()
+        (self.root / 'q L np.mp3').touch()
+        self.launch()
+        self.send('lq L np.mp3')
+        self.expect('File: q L np.mp3')
+        self.send('\x1b')
+        self.expect('Ready')
+        self.quit()
+        self.assertFalse((self.root / 'pid').exists())
+
+    def test_missing_mpv(self):
+        (self.root / 'empty.mp3').touch()
+        self.launch()
+        self.send('lempty.mp3\r')
+        self.expect('Install mpv')
+        self.quit()
+
+    def test_install_runs_exact_command_after_i_and_y(self):
+        self.fake()
+        (self.root / 'mpv').rename(self.root / 'staged')
+        expected = [[*command, 'mpv'] for command in self.fake_manager()]
+        (self.root / 'empty.mp3').touch()
+        self.launch()
+        self.send('lempty.mp3\r')
+        self.expect(' '.join(expected[0]))
+        self.expect('i install')
+        self.arm()
+        self.assertEqual(self.installs(), [])
+        self.send('y')
+        self.expect('Password:')
+        # The line belongs to the installer; the `q` typed after it is dropped.
+        self.send('secret q\rq')
+        self.expect('Installed')
+        self.read_for(0.3)
+        self.assertIsNone(self.cli.poll(), 'type-ahead was replayed')
+        self.output.clear()
+        self.send('i')
+        self.read_for(0.3)
+        self.assertNotIn(b'Run it now?', self.output)
+        self.assertEqual(self.installs(), expected)
+        self.assertEqual(json.loads((self.root / 'typed').read_text()),
+                         ['secret q\n', True, True])
+        self.send(' ')
+        self.shows('Playing', 'Demo[2J')
+        self.quit()
+
+    def test_install_needs_both_keys(self):
+        self.fake_manager()
+        (self.root / 'empty.mp3').touch()
+        self.launch()
+        self.send('lempty.mp3\r')
+        self.expect('i install')
+        self.send('y')  # No confirmation is pending.
+        for cancel in ('n', 'q', '\r', '\x1b', 'i', '\x19'):  # \x19 is Ctrl-Y.
+            with self.subTest(cancel=cancel):
+                self.arm()
+                self.send(cancel)
+                self.expect('i install')
+                self.send('y')
+        self.read_for(0.3)
+        self.assertEqual(self.installs(), [])
+        self.quit()
+
+    def test_pasted_or_hasty_keys_never_install(self):
+        self.fake_manager()
+        (self.root / 'empty.mp3').touch()
+        self.launch()
+        self.send('lempty.mp3\r')
+        self.expect('i install')
+        self.send('iy')  # Arrives at once, like a paste.
+        self.read_for(0.5)
+        self.send('y')  # The paste didn't leave a confirmation pending.
+        self.read_for(0.3)
+        self.assertEqual(self.installs(), [])
+        self.send('i')
+        self.expect('Run it now?')
+        self.send('y')  # Too soon after the prompt.
+        self.expect('i install')
+        self.read_for(0.4)
+        self.send('y')
+        self.read_for(0.3)
+        self.assertEqual(self.installs(), [])
+        self.quit()
+
+    def test_offer_screen_shows_input_errors(self):
+        (self.root / 'empty.mp3').touch()
+        self.launch()
+        self.send('lempty.mp3\r')
+        self.expect('Install mpv')
+        self.send('lmissing\r')
+        self.expect('Check the local file path')
+        self.quit()
+
+    def test_failed_install_is_reported(self):
+        self.fake_manager()
+        (self.root / 'fail').touch()
+        (self.root / 'empty.mp3').touch()
+        self.launch()
+        self.send('lempty.mp3\r')
+        self.expect('i install')
+        self.confirm()
+        self.expect('Password:')
+        self.send('\r')
+        self.expect('Install failed')
+        self.expect('i install')
+        self.quit()
+
+    def test_no_package_manager_shows_url_only(self):
+        self.fake_manager()
+        (self.root / 'empty.mp3').touch()
+        # A manager reachable only through a relative PATH entry doesn't count.
+        self.extra_env['PATH'] = '.'
+        self.launch()
+        self.send('lempty.mp3\r')
+        self.expect('https://mpv.io/installation/')
+        self.expect('q quit')
+        self.send('iy')
+        self.read_for(0.3)
+        for text in (b'i install', b'Run it now?', b'Command to install'):
+            self.assertNotIn(text, self.output)
+        self.assertEqual(self.installs(), [])
+        self.quit()
+
+    def test_missing_ytdlp_stops_links_before_mpv(self):
+        self.fake()
+        (self.root / 'yt-dlp').unlink()
+        expected = [[*command, 'yt-dlp'] for command in self.fake_manager()]
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.expect('Install yt-dlp and check PATH')
+        self.expect('i install')
+        self.assertFalse((self.root / 'pid').exists())
+        self.confirm()
+        self.expect('Password:')
+        self.send('\r')
+        self.expect('Installed')
+        self.assertEqual(self.installs(), expected)
+        self.quit()
+
+    def test_local_playlist(self):
+        self.fake()
+        lists = self.root / 'lists'
+        lists.mkdir()
+        first, second, third = (lists / name for name in ('first.mp3', 'second song.mp3', 'third.mp3'))
+        for path in (first, second, third):
+            path.write_bytes(MP3_HEADER)
+        (lists / 'mix.M3U').write_bytes(
+            f'#EXTM3U\r\n\r\nfirst.mp3\r\nsecond song.mp3\r\n{third}\r\n'.encode())
+        self.launch()
+        self.send('llists/mix.M3U\r')
+        self.shows('Playing', 'first.mp3', '1 of 3')
+        self.expect('n/p track')
+        self.send('p')  # No previous item.
+        original = second.stat()
+        renamed = second.with_suffix('.old')
+        second.rename(renamed)
+        second.touch()
+        (self.root / 'eof').touch()
+        self.shows('Playing', 'second song.mp3', '2 of 3')  # Fake mpv advances without a CLI command.
+        self.expect('n/p track')
+        self.send('n')
+        self.shows('Playing', 'third.mp3', '3 of 3')
+        self.expect('n/p track')
+        self.send('np')  # No next item; previous should return to the second descriptor.
+        self.shows('Playing', 'second song.mp3', '2 of 3')
+        self.quit()
+        plays = [json.loads(line) for line in (self.root / 'plays').read_text().splitlines()]
+        self.assertEqual(plays, [[path.st_dev, path.st_ino] for path in
+                                 (first.stat(), original, third.stat(), original)])
+        commands = [cmd for cmd in self.commands() if cmd[0] != 'observe_property']
+        self.assertEqual([cmd[0] for cmd in commands],
+                         ['loadfile'] * 3 + ['playlist-play-index', 'playlist-next', 'playlist-prev'])
+        self.assertTrue(all(cmd[2] == 'append' for cmd in commands[:3]))
+        self.assertIn('--prefetch-playlist=no', json.loads((self.root / 'args').read_text()))
+
+    def test_link_uses_extractor_and_url(self):
+        self.fake()
+        self.fake_extractor()
+        self.launch()
+        self.send(f'l{LINK}\r')
+        _, extractor = self.live_extractor()
+        self.shows('Playing', 'Demo[2J')
+        args = json.loads((self.root / 'args').read_text())
+        for flag in ['--no-config', '--load-scripts=yes', '--ytdl=yes',
+                     '--ytdl-format=bestaudio/best', '--no-terminal',
+                     '--input-terminal=no', '--no-video', '--idle=yes',
+                     '--prefetch-playlist=no', '--autoload-files=no',
+                     '--script-opts=ytdl_hook-ytdl_path=yt-dlp']:
+            self.assertIn(flag, args)
+        # Options unknown to older mpv go in an included file, where they aren't fatal.
+        include = next(a.split('=', 1)[1] for a in args if a.startswith('--include='))
+        optional = Path(include).read_text().splitlines()
+        for name in ['console', 'osd-console', 'commands', 'select', 'context-menu', 'positioning']:
+            self.assertIn(f'load-{name}=no', optional)
+            self.assertNotIn(f'--load-{name}=no', args)
+        # Keep mpv's list expansion so a video+list link queues the whole list.
+        self.assertIn('--ytdl-raw-options=ignore-config=,no-cache-dir=,yes-playlist=', args)
+        for flag in ['--access-references=no', '--ytdl=no', '--load-scripts=no']:
+            self.assertNotIn(flag, args)
+        load = next(cmd for cmd in self.commands() if cmd[0] == 'loadfile')
+        self.assertEqual(load, ['loadfile', LINK, 'replace'])
+        self.assertNotIn('fd://', (self.root / 'commands').read_text())
+        self.send(' ')
+        self.shows('Paused', 'Demo')
+        self.quit()
+        self.assert_extractor_exited(extractor)
+
+    def test_links_are_generic_and_validated(self):
+        self.playing()
+        pid = (self.root / 'pid').read_text()
+        before = self.commands()
+        for bad, error in [
+            ('https://', 'Unsupported link'),
+            ('https://?x=1', 'Unsupported link'),
+            ('https://#fragment', 'Unsupported link'),
+            ('https:///path', 'Unsupported link'),
+            ('https://:443/path', 'Unsupported link'),
+            ('https://user@/path', 'Unsupported link'),
+            ('https://[]/path', 'Unsupported link'),
+            ('https://media.example.test:abc/path', 'Unsupported link'),
+            ('https://media.example.test/has space', 'Unsupported link'),
+            ('ftp://media.example.test/a', 'Unsupported link'),
+            ('file:///tmp/a.mp3', 'Unsupported link'),
+            ('javascript:alert(1)', 'Check the local file path'),
+            ('data:audio/mp3;base64,AAAA', 'Check the local file path'),
+        ]:
+            with self.subTest(bad=bad):
+                self.send(f'l{bad}\r')
+                self.expect(error)
+                self.assertEqual((self.root / 'pid').read_text(), pid)
+                self.assertEqual(self.commands(), before)
+        for link in ['http://localhost.invalid/a', 'https://media.example.test?x=1#y',
+                     'https://[::1]:8080/a']:
+            with self.subTest(link=link):
+                self.send(f'l{link}\r')
+                self.shows('Playing', 'Demo[2J', timeout=7)
+        self.quit()
+
+    def test_link_mpv_exits_first_with_live_extractor(self):
+        self.fake()
+        self.fake_extractor()
+        self.launch()
+        self.send(f'l{LINK}\r')
+        player, extractor = self.live_extractor()
+        self.shows('Playing', 'Demo[2J')
+        (self.root / 'exit-first').touch()
+        self.assert_exited(player, returncode=1)
+        self.assertTrue((self.root / 'exiting').exists())
+        self.assert_extractor_exited(extractor)
+
+    def test_link_mpv_exits_before_ipc_with_live_extractor(self):
+        self.fake()
+        self.fake_extractor()
+        (self.root / 'exit-before-ipc').touch()
+        self.launch(before_exec=ignore_child_exit)
+        self.send(f'l{LINK}\r')
+        player, extractor = self.live_extractor()
+        (self.root / 'exit-first').touch()
+        self.expect('Cannot start mpv', timeout=2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(player, 0)
+        self.assert_extractor_exited(extractor)
+        self.quit()
+
+    def test_link_playlist_redirect_continues_loading_and_navigates(self):
+        self.fake()
+        (self.root / 'expand-playlist').touch()
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.shows('Loading', LINK, '1 of 2  0s')  # Only emitted after redirect.
+        (self.root / 'resume-expansion').touch()
+        self.shows('Playing', 'Link item 1', '1 of 2')
+        self.expect('n/p track')
+        self.send('N')
+        self.shows('Playing', 'Link item 2', '2 of 2')
+        self.expect('n/p track')
+        self.send('P')
+        self.shows('Playing', 'Link item 1', '1 of 2')
+        self.quit()
+        self.assertNotIn(b'Cannot play link', self.output)
+        controls = [cmd for cmd in self.commands() if cmd[0] in ('playlist-next', 'playlist-prev')]
+        self.assertEqual(controls, [['playlist-next', 'weak'], ['playlist-prev', 'weak']])
+        plays = [json.loads(line) for line in (self.root / 'plays').read_text().splitlines()]
+        self.assertEqual(plays, [f'{LINK}&item={i}' for i in (1, 2, 1)])
+
+    def test_link_playlist_redirect_keeps_load_timeout(self):
+        self.fake()
+        (self.root / 'expand-playlist').touch()
+        self.extra_env[LINK_TIMEOUT_ENV] = '3000'
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.expect('Loading timed out; check link and network', timeout=15)
+        self.quit()
+
+    def test_link_playlist_starts_at_linked_video_with_position(self):
+        self.fake()
+        (self.root / 'list-12').touch()
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.shows('Playing', 'Link item 3', '3 of 12')
+        self.expect('n/p track')
+        self.send('n')
+        self.shows('Playing', 'Link item 4', '4 of 12')
+        self.send('P')
+        self.shows('Playing', 'Link item 3', '3 of 12')
+        self.quit()
+        plays = [json.loads(line) for line in (self.root / 'plays').read_text().splitlines()]
+        self.assertEqual(plays, [f'{LINK}&item={i}' for i in (3, 4, 3)])
+
+    def test_link_playlist_auto_advance_never_shows_previous_title(self):
+        self.fake()
+        (self.root / 'list-12').touch()
+        (self.root / 'eof-gap').touch()
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.shows('Playing', 'Link item 3', '3 of 12')
+        before = len(self.output)
+        (self.root / 'eof').touch()
+        self.read_for(0.3)
+        gap = self.output[before:].decode('utf-8', 'ignore')
+        self.assertIn('Loading', gap)
+        gap = gap[gap.index('Loading'):]  # Playing frames animate until the EOF arrives.
+        self.assertIn('3 of 12', gap)
+        self.assertNotIn('Link item 3', gap)
+        (self.root / 'gap-release').touch()
+        self.shows('Playing', 'Link item 4', '4 of 12')
+        self.quit()
+
+    def test_link_playlist_title_falls_back_to_media_title(self):
+        self.fake()
+        (self.root / 'list-12').touch()
+        (self.root / 'media-only').touch()
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.shows('Playing', 'Media item 3', '3 of 12')
+        self.quit()
+
+    def test_narrow_terminal_keeps_playlist_position(self):
+        self.fake()
+        (self.root / 'list-12').touch()
+        self.resize(40)
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.shows('Playing', 'Link item 3', '3 of 12')
+        self.read_for(0.3)
+        for line in self.frames()[-1].split('\r\n'):
+            self.assertLessEqual(len(line), 39, line)
+        self.quit()
+
+    def test_link_failure_reports_actionable_error(self):
+        self.fake()
+        (self.root / 'reject').touch()
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.expect('Cannot load link; check URL and yt-dlp')
+        self.quit()
+
+    def test_link_load_timeout_with_live_extractor(self):
+        self.fake()
+        self.fake_extractor()
+        (self.root / 'hold-load').touch()
+        self.extra_env[LINK_TIMEOUT_ENV] = '3000'
+        self.launch()
+        self.send(f'l{LINK}\r')
+        player, extractor = self.live_extractor()
+        started = time.monotonic()
+        self.expect('Loading timed out; check link and network', timeout=15)
+        # The override must still wait, not fail on the first poll.
+        self.assertGreater(time.monotonic() - started, 2)
+        self.assertEqual(json.loads((self.root / 'plays').read_text()), LINK)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(player, 0)
+        self.assert_extractor_exited(extractor)
+        self.quit()
+
+    def test_playlist_accepts_audio_headers_without_extension_match(self):
+        self.fake()
+        self.launch()
+        # Header bytes only, not decodable media.
+        for name, header in [('flac-track', b'fLaC' + bytes(8)),
+                             ('rifx-track.wav', b'RIFX' + bytes(4) + b'WAVE')]:
+            with self.subTest(name=name):
+                (self.root / name).write_bytes(header)
+                (self.root / 'mix.m3u').write_text(f'{name}\n')
+                self.send('lmix.m3u\r')
+                self.shows('Playing', name)
+        self.quit()
+
+    def test_invalid_playlist_keeps_existing_playback(self):
+        self.playing()
+        pid = (self.root / 'pid').read_text()
+        before = self.commands()
+        (self.root / 'nested.m3u').write_bytes(MP3_HEADER)
+        (self.root / 'valid.mp3').write_bytes(MP3_HEADER)
+        (self.root / 'disguised.mp3').write_text('#EXTM3U\nvalid.mp3\n')
+        (self.root / 'plain.wav').write_text('This is not WAV data.\n')
+        (self.root / 'unknown.bin').write_bytes(bytes(12))
+        (self.root / 'directory.mp3').mkdir()
+        os.mkfifo(self.root / 'pipe.mp3')
+        cases = ['https://invalid.example/a', 'file:empty.mp3', 'nested.m3u',
+                 'missing.mp3', 'directory.mp3', 'pipe.mp3', '/dev/null',
+                 'disguised.mp3', 'plain.wav', 'unknown.bin']
+        for entry in cases:
+            (self.root / 'bad.m3u').write_text(f'# comment\nvalid.mp3\n{entry}\n')
+            self.send('lbad.m3u\r')
+            self.expect('Playlist line 3:')
+            self.assertEqual((self.root / 'pid').read_text(), pid)
+            self.assertEqual(self.commands(), before)
+        self.send(' ')
+        self.shows('Paused', 'Demo')
+        self.quit()
+
+    def test_playlist_navigation_during_load(self):
+        self.fake()
+        (self.root / 'hold-load').touch()
+        for name in ('first.mp3', 'second.mp3'):
+            (self.root / name).write_bytes(MP3_HEADER)
+        (self.root / 'mix.m3u').write_text('first.mp3\nsecond.mp3\n')
+        self.launch()
+        self.send('lmix.m3u\r')
+        self.shows('Loading', 'first.mp3', '1 of 2  0s')
+        self.send('p \x1b[D\x1b[Cn')
+        self.shows('Loading', 'second.mp3', '2 of 2  0s')
+        self.send('n \x1b[D\x1b[Cp')
+        self.shows('Loading', 'first.mp3', '1 of 2  0s')
+        self.quit()
+        controls = [cmd for cmd in self.commands() if cmd[0] in
+                    ('playlist-next', 'playlist-prev', 'seek', 'cycle')]
+        self.assertEqual(controls, [['playlist-next', 'weak'], ['playlist-prev', 'weak']])
+
+    def test_loading_spinner_and_seconds(self):
+        (self.root / 'hold-load').touch()
+        self.load(args=['--minimal'])
+        self.shows('Loading', 'empty.mp3', '1s')
+        self.output.clear()
+        self.read_for(0.4)
+        self.assertGreaterEqual(len(self.spinner_frames()), 2)
+        self.quit()
+
+    def test_buffering_spinner(self):
+        (self.root / 'buffer-hold').touch()
+        self.load(args=['--minimal'])
+        self.shows('Buffering', 'Demo[2J', timeout=4)
+        self.output.clear()
+        self.read_for(0.4)
+        self.assertGreaterEqual(len(self.spinner_frames()), 2)
+        self.quit()
+
+    def test_state_glyphs(self):
+        self.load()
+        self.shows('▶ Playing', 'Demo[2J')
+        self.send(' ')
+        self.shows('⏸ Paused', 'Demo')
+        self.send(' ')
+        self.shows('▶ Playing', 'Demo')
+        (self.root / 'eof').touch()
+        self.expect('■ Finished')
+        self.quit()
+
+    def test_stop_and_replay(self):
+        self.playing()
+        old = self.live_player()
+        self.expect('s stop')
+        self.send('ls')  # While typing, s is text, not a command.
+        self.expect('File: s')
+        self.send('\x1b')
+        self.shows('Playing', 'Demo')
+        self.send('s')
+        self.expect('■ Stopped')
+        with self.assertRaises(ProcessLookupError):
+            os.kill(old, 0)
+        self.assertIsNone(self.cli.poll())  # The app stays open.
+        self.send(' ')
+        self.shows('▶ Playing', 'Demo[2J')
+        self.assertNotEqual(int((self.root / 'pid').read_text()), old)
+        self.assertEqual(len((self.root / 'plays').read_text().splitlines()), 2)
+        self.quit()
+
+    def test_finished_replay_reruns_preflight(self):
+        self.playing()
+        old = self.live_player()
+        (self.root / 'eof').touch()
+        self.expect('■ Finished')
+        self.expect('space replay')
+        self.send(' ')
+        self.shows('▶ Playing', 'Demo[2J')
+        with self.assertRaises(ProcessLookupError):
+            os.kill(old, 0)
+        self.quit()
+
+    def test_narrow_terminal_truncates_long_name(self):
+        self.fake()
+        name = 'a-very-long-track-name-that-keeps-going-and-going-forever.mp3'
+        (self.root / name).touch()
+        (self.root / 'hold-load').touch()
+        self.resize(60)
+        self.launch()
+        self.send(f'l{name}\r')
+        self.expect('Loading', timeout=4)
+        self.read_for(0.5)
+        for frame in self.frames():
+            for line in frame.split('\r\n'):
+                self.assertLessEqual(len(line), 59, line)
+        last = self.frames()[-1]
+        for text in ('…', 's stop', 'q quit'):
+            self.assertIn(text, last)
+        self.quit()
+
+    def test_space_between_queue_items_does_not_replay(self):
+        self.fake()
+        (self.root / 'eof-gap').touch()
+        for name in ('first.mp3', 'second.mp3'):
+            (self.root / name).write_bytes(MP3_HEADER)
+        (self.root / 'mix.m3u').write_text('first.mp3\nsecond.mp3\n')
+        self.launch()
+        self.send('lmix.m3u\r')
+        self.shows('Playing', 'first.mp3', '1 of 2')
+        self.expect('n/p track')
+        (self.root / 'eof').touch()
+        self.shows('Loading', 'first.mp3', '1 of 2')  # Between items: not Finished.
+        self.assertNotIn('space replay', self.pending.decode('utf-8', 'ignore'))
+        self.send(' ')
+        self.read_for(0.3)
+        (self.root / 'gap-release').touch()
+        self.shows('Playing', 'second.mp3', '2 of 2')
+        self.quit()
+        plays = [json.loads(line) for line in (self.root / 'plays').read_text().splitlines()]
+        self.assertEqual(len(plays), 2)
+
+    def test_queue_opens_moves_and_jumps(self):
+        self.fake()
+        (self.root / 'list-12').touch()
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.shows('Playing', 'Link item 3', '3 of 12')
+        self.send('\t')
+        self.expect('Queued 6')  # Rows 1-7 fetched by index.
+        self.send('\x1b[B\x1b[B')
+        self.expect('›     5  Queued 5')
+        self.send('\r')
+        self.shows('Playing', 'Link item 5', '5 of 12')
+        self.send('\t')
+        self.expect('tab queue')
+        self.assertNotIn('Queue ·', self.frames()[-1])
+        self.quit()
+        commands = self.commands()
+        self.assertIn(['playlist-play-index', 4], commands)
+        asked = [cmd[1] for cmd in commands if cmd[0] == 'get_property']
+        self.assertEqual(len(asked), len(set(asked)))  # Each row is asked once.
+        self.assertLess(len(asked), 12)
+
+    def test_local_queue_shows_file_names(self):
+        self.fake()
+        for name in ('first.mp3', 'second.mp3'):
+            (self.root / name).write_bytes(MP3_HEADER)
+        (self.root / 'mix.m3u').write_text('first.mp3\nsecond.mp3\n')
+        self.launch()
+        self.send('lmix.m3u\r')
+        self.shows('Playing', '', '1 of 2')
+        self.send('\t')
+        self.expect('▶   1')
+        self.expect('2  ')
+        self.quit()
+
+    def test_color_flags_and_no_color(self):
+        for args, env, colored in [([], '', True), ([], '1', False),
+                                   (['--no-color'], '', False), (['--color'], '1', True)]:
+            with self.subTest(args=args, env=env):
+                self.output.clear()
+                self.pending = b''
+                self.extra_env['NO_COLOR'] = env
+                self.launch(args=args)
+                self.assertEqual(b'\x1b[2m' in self.output, colored)
+                self.quit()
+
+    def test_playlist_bounds(self):
+        self.fake()
+        self.launch()
+        (self.root / 'valid.mp3').write_bytes(MP3_HEADER)
+        for data, error in [(b'#' * (64 * 1024 + 1), 'Playlist exceeds 64 KiB'),
+                            (b'valid.mp3\n' * 65, 'Playlist exceeds 64 entries')]:
+            (self.root / 'big.m3u').write_bytes(data)
+            self.send('lbig.m3u\r')
+            self.expect(error)
+        self.quit()
+        self.assertFalse((self.root / 'pid').exists())
+
+    def test_reject_playlist_and_uri(self):
+        self.fake()
+        self.launch()
+        for name in ['list.M3U8', 'list.pls', 'file:empty.mp3']:
+            (self.root / name).touch()
+            self.send(f'l{name}\r')
+            self.expect('Check the local file path')
+        self.quit()
+        self.assertFalse((self.root / 'pid').exists())
+
+    def test_invalid(self):
+        self.launch()
+        os.mkfifo(self.root / 'pipe')
+        for path in ['', '.', '/dev/null', 'pipe', 'missing']:
+            self.send(f'l{path}\r')
+            self.expect('Check the local file path')
+        self.quit()
+
+    def test_help_flag_needs_no_terminal_or_mpv(self):
+        for flag in ('-h', '--help'):
+            with self.subTest(flag=flag):
+                done = subprocess.run(
+                    [CLI, flag], cwd=self.root, stdin=subprocess.DEVNULL,
+                    capture_output=True, timeout=5,
+                    env=dict(os.environ, **self.home_env, PATH=str(self.root)))
+                self.assertEqual((done.returncode, done.stderr), (0, b''))
+                for text in ('Usage: groovy-cli', '--minimal', '--no-color',
+                             'open a file or link', 'minimal mode (remembered)'):
+                    self.assertIn(text, done.stdout.decode())
+        self.assertFalse(self.config.exists())
+
+    def test_help_screen_toggles_while_playing(self):
+        self.playing()
+        self.expect('h help')
+        self.send('h')
+        for text in ('minimal mode: off', 'open a file or link', 'pause / replay', 'seek',
+                     'next / previous track', 'enter play)', 'close help', 'quit'):
+            self.expect(text)
+        self.send(' s')  # Help only takes h, esc, m and q.
+        self.read_for(0.3)
+        for close in ('h', '\x1b'):
+            self.send(close)
+            self.shows('Playing', 'Demo')
+            self.send('h')
+            self.expect('close help')
+        self.send('q')
+        self.assertEqual(self.cli.wait(timeout=3), 0)
+        self.assertFalse(any(cmd[0] == 'cycle' for cmd in self.commands()))
+        self.assertFalse(self.marker.exists())
+
+    def test_h_and_m_are_letters_while_typing(self):
+        self.launch()
+        self.send('lhm')
+        self.expect('File: hm')
+        self.send('\x1b')
+        self.expect('Ready')
+        self.quit()
+        self.assertFalse(self.config.exists())
+
+    def test_narrow_terminal_drops_help_hint_first(self):
+        self.resize(20)
+        self.launch()
+        self.assertNotIn('h help', self.frames()[-1])
+        self.quit()
+
+    def minimal_shows(self, state, args=()):
+        self.pending = b''
+        self.launch(args=args)
+        self.send('h')
+        self.expect(f'minimal mode: {state}')
+
+    def test_minimal_mode_is_remembered(self):
+        self.minimal_shows('off')
+        self.send('m')
+        self.expect('minimal mode: on')
+        self.quit()
+        self.assertEqual(self.marker.read_bytes(), b'')
+        self.minimal_shows('on')
+        self.send('M')
+        self.expect('minimal mode: off')
+        self.quit()
+        self.assertFalse(self.marker.exists())
+        self.assertTrue(self.marker.parent.is_dir())
+
+    def test_minimal_for_one_run_writes_nothing(self):
+        for args, value in ((['--minimal'], ''), ([], '1')):
+            with self.subTest(args=args, value=value):
+                self.extra_env['GROOVY_MINIMAL'] = value
+                self.minimal_shows('on', args)
+                self.quit()
+                self.assertFalse(self.config.exists())
+
+    def test_relative_xdg_config_home_is_ignored(self):
+        self.extra_env['XDG_CONFIG_HOME'] = 'relative'
+        self.minimal_shows('off')
+        self.send('m')
+        self.expect('minimal mode: on')
+        self.quit()
+        self.assertTrue((self.root / 'home/.config/groovy-cli/minimal').is_file())
+        self.assertFalse((self.root / 'relative').exists())
+
+    def test_minimal_write_failure_is_only_a_message(self):
+        self.config.write_text('keep')  # A file where the directory would go.
+        self.minimal_shows('off')
+        self.send('m')
+        self.expect('minimal mode: on (not saved)')
+        self.quit()
+        self.assertEqual(self.config.read_text(), 'keep')
+
+    def last_frame(self, settle=0.3):
+        self.read_for(settle)
+        return self.frames()[-1].split('\r\n')
+
+    def forget(self):
+        """Drop everything an earlier run printed."""
+        self.drain_output()
+        self.output.clear()
+        self.pending = b''
+
+    def assert_silent(self):
+        self.read_for(0.3)
+        self.output.clear()
+        self.read_for(0.6)
+        self.assertEqual(bytes(self.output), b'')
+
+    def header(self, frame):
+        lines = frame.split('\r\n')
+        return lines[2] if lines[:2] == LOGO else lines[0]
+
+    def headers(self, state, seconds=0.6):
+        self.output.clear()
+        self.read_for(seconds)
+        return [h for h in map(self.header, self.frames()) if state in h]
+
+    def test_logo_is_on_top_of_every_screen(self):
+        self.playing()
+        for keys, text in [('', 'Playing'), ('l', 'File: '), ('\x1b', 'Playing'),
+                           ('h', 'close help'), ('hs', 'Stopped')]:
+            with self.subTest(text=text):
+                self.send(keys)
+                self.expect(text)
+                frame = self.last_frame()
+                self.assertEqual(frame[:2], LOGO)
+                self.assertIn(text, '\n'.join(frame))
+        self.quit()
+
+    def test_minimal_has_no_logo_animation_or_bars(self):
+        self.load(args=['--minimal'])
+        self.shows('▶ Playing', 'Demo')
+        self.assert_silent()
+        self.send('h')
+        self.expect('close help')
+        text = self.output.decode('utf-8', 'ignore')
+        self.assertFalse(set('▁▂▃▄▅▆▇█▀') & set(text))
+        self.send('hm')  # Leaving minimal mode brings the logo back, without a startup.
+        self.expect(LOGO[1])
+        self.quit()
+
+    def test_logo_needs_room(self):
+        for columns, rows, shown in [(24, 40, True), (23, 40, False),
+                                     (80, 5, True), (80, 4, False)]:
+            with self.subTest(columns=columns, rows=rows):
+                self.forget()
+                self.resize(columns, rows)
+                self.launch()
+                frame = self.last_frame()
+                self.assertEqual(frame[:2] == LOGO, shown, frame)
+                self.assertLessEqual(max(len(f.split('\r\n')) for f in self.frames()), rows)
+                self.quit()
+
+    def test_queue_beats_logo_on_a_short_terminal(self):
+        self.fake()
+        (self.root / 'list-12').touch()
+        self.resize(80, 7)
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.shows('Playing', 'Link item 3', '3 of 12')
+        self.send('\t')
+        self.expect('Queue ·')
+        frame = self.last_frame()
+        self.assertNotEqual(frame[:2], LOGO)
+        self.assertIn('›', frame[-1])
+        self.assertLessEqual(max(len(f.split('\r\n')) for f in self.frames()), 7)
+        self.quit()
+
+    def test_startup_animates_then_settles_into_the_logo(self):
+        self.launch(ready='▂▂▂▂▂')
+        self.expect('q quit', timeout=2)
+        self.assertGreaterEqual(len(set(self.frames())), 5)
+        self.assertEqual(self.last_frame()[:2], LOGO)
+        self.assert_silent()
+        self.quit()
+
+    def test_a_key_ends_startup_and_still_acts(self):
+        for key, text in [('l', 'File: '), ('h', 'close help')]:
+            with self.subTest(key=key):
+                self.forget()
+                self.launch(ready='▂▂▂▂▂')
+                self.send(key)
+                self.expect(text, timeout=0.4)
+                self.assertEqual(self.last_frame(0.1)[:2], LOGO)
+                if key == 'l':
+                    self.send('\x1b')
+                    self.expect('Ready')  # Esc and q together would read as Alt-q.
+                self.quit()
+        self.forget()
+        self.launch(ready='▂▂▂▂▂')
+        self.quit()
+
+    def test_loading_wave_keeps_seconds(self):
+        (self.root / 'hold-load').touch()
+        self.load()
+        self.shows('Loading', 'empty.mp3', '1s')
+        self.assertGreaterEqual(len(set(self.headers('Loading'))), 3)
+        self.assertEqual(self.spinner_frames(), set())
+        self.quit()
+
+    def test_bars_bounce_freeze_and_disappear(self):
+        self.playing()
+        self.assertGreaterEqual(len(set(self.headers('▶ Playing'))), 3)
+        self.send(' ')
+        self.shows('⏸ Paused', 'Demo')
+        self.assert_silent()
+        self.send('h')
+        self.expect('close help')
+        self.send('h')
+        self.shows('⏸ Paused', 'Demo')
+        paused = self.header(self.frames()[-1])
+        self.assertRegex(paused, '⏸ Paused  [▁▂▃▄▅▆▇█]{5}')
+        self.send('s')
+        self.expect('■ Stopped')
+        self.assertNotRegex(self.header('\r\n'.join(self.last_frame())), '[▁▂▃▄▅▆▇█]')
+        self.assert_silent()
+        self.quit()
+
+    def test_buffering_bars_are_flat(self):
+        (self.root / 'buffer-hold').touch()
+        self.load()
+        self.shows('… Buffering  ▁▁▁▁▁', 'Demo[2J')
+        self.quit()
+
+    def test_error_stutters_once(self):
+        (self.root / 'reject').touch()
+        self.load()
+        self.expect('Cannot load file; check audio format')
+        text = self.output.decode('utf-8', 'ignore')
+        for bars in STUTTER:
+            self.assertIn(bars, text)
+        self.assert_silent()
+        for keys in ('h', 'h', 'l', '\x1b'):
+            self.send(keys)
+            self.read_for(0.2)
+        text = self.output.decode('utf-8', 'ignore')
+        self.assertIn('close help', text)
+        for bars in STUTTER:
+            self.assertNotIn(bars, text)
+        self.quit()
+
+    def test_quit(self):
+        self.launch()
+        self.assertNotEqual(termios.tcgetattr(self.slave), self.before)
+        self.quit()
+
+
+if __name__ == '__main__':
+    unittest.main()

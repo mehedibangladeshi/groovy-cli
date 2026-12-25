@@ -1,0 +1,510 @@
+//! Inline player view: a few lines redrawn in place, plus an optional queue.
+use super::{Status, clock, install::Offer};
+use crossterm::terminal;
+use std::{ops::Range, time::Duration};
+
+const SPINNER: [&str; 10] = [
+    "\u{280b}", "\u{2819}", "\u{2839}", "\u{2838}", "\u{283c}", "\u{2834}", "\u{2826}", "\u{2827}",
+    "\u{2807}", "\u{280f}",
+];
+// Animations step every 100 ms; bars and wave go while something moves.
+const LOGO: [&str; 2] = ["▄▀▀ █▀▄ ▄▀▄ ▄▀▄ █ █ ▀▄▀", "▀▄█ █▀▄ ▀▄▀ ▀▄▀ ▀▄▀  █ "];
+const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const WAVE: [char; 11] = ['▂', '▄', '▆', '▄', '▂', '▁', ' ', ' ', ' ', ' ', ' '];
+const STUTTER: [&str; 4] = ["▆▃▇▅▄", "▆▃▇▅▄", "▂▆▃▇▁", "▁▃▁▂▁"];
+pub const INTRO: Duration = Duration::from_millis(700);
+const WIDTH: usize = 80;
+const QUEUE_ROWS: usize = 7;
+
+// The 16 ANSI colors follow the user's terminal theme.
+const PLAIN: &str = "";
+const BOLD: &str = "1";
+const DIM: &str = "2";
+const RED: &str = "31";
+const GREEN: &str = "32";
+const YELLOW: &str = "33";
+const MAGENTA: &str = "35";
+const CYAN: &str = "36";
+
+type Line = Vec<(&'static str, String)>;
+
+// One column is left free so a full line never triggers terminal autowrap.
+pub fn terminal_size() -> (usize, usize) {
+    match terminal::size() {
+        Ok((columns, rows)) if columns > 0 && rows > 0 => {
+            (usize::from(columns) - 1, usize::from(rows))
+        }
+        _ => (79, 24),
+    }
+}
+
+// The queue rows that fit, keeping the selection in view.
+pub fn window(selected: usize, count: usize, rows: usize) -> Range<usize> {
+    let height = rows.saturating_sub(7).clamp(1, QUEUE_ROWS).min(count);
+    let start = selected.saturating_sub(height / 2).min(count - height);
+    start..start + height
+}
+
+// Conservative terminal width: non-ASCII counts as two cells, without a crate.
+// Block elements (logo and bars) are one.
+fn char_cells(c: char) -> usize {
+    if c.is_ascii() || ('\u{2580}'..='\u{259f}').contains(&c) {
+        1
+    } else {
+        2
+    }
+}
+
+fn cells(text: &str) -> usize {
+    text.chars().map(char_cells).sum()
+}
+
+fn take(text: &str, max: usize) -> String {
+    let mut used = 0;
+    text.chars()
+        .take_while(|&c| {
+            used += char_cells(c);
+            used <= max
+        })
+        .collect()
+}
+
+// Cut text to at most `max` cells, ending with … when shortened.
+fn truncate(text: &str, max: usize) -> String {
+    if cells(text) <= max {
+        text.into()
+    } else if max < 2 {
+        String::new()
+    } else {
+        format!("{}…", take(text, max - 2))
+    }
+}
+
+// Drop control characters (titles are untrusted), cut to the width, add color.
+fn paint(line: Line, columns: usize, color: bool) -> String {
+    let mut out = String::new();
+    let mut left = columns;
+    for (style, text) in line {
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        let part = take(&clean, left);
+        left -= cells(&part);
+        if color && !style.is_empty() && !part.is_empty() {
+            out.push_str(&format!("\x1b[{style}m{part}\x1b[0m"));
+        } else {
+            out.push_str(&part);
+        }
+        if part.len() < clean.len() {
+            break;
+        }
+    }
+    out
+}
+
+// Box-drawing glyphs are one cell wide, so this counts characters.
+fn progress(elapsed: f64, duration: Option<f64>, width: usize) -> Line {
+    let Some(total) = duration.filter(|total| *total > 0.0) else {
+        return vec![(PLAIN, format!("   {}", clock(elapsed)))];
+    };
+    let (start, end) = (clock(elapsed), clock(total));
+    let bar = width.saturating_sub(start.len() + end.len() + 7);
+    let filled = ((elapsed / total).clamp(0.0, 1.0) * bar as f64) as usize;
+    let filled = filled.min(bar.saturating_sub(1));
+    let mut line = vec![(PLAIN, format!("   {start}  "))];
+    if bar >= 4 {
+        line.push((CYAN, format!("{}╸", "━".repeat(filled))));
+        line.push((DIM, "─".repeat(bar - filled - 1)));
+        line.push((PLAIN, "  ".into()));
+    } else {
+        line.push((PLAIN, "/ ".into()));
+    }
+    line.push((PLAIN, end));
+    line
+}
+
+// Hints are listed with a rank; the least important are dropped to fit.
+fn hints(mut all: Vec<(u8, &str)>, columns: usize) -> Line {
+    let width = |all: &[(u8, &str)]| 1 + all.iter().map(|(_, h)| cells(h) + 2).sum::<usize>();
+    while all.len() > 1 && width(&all) > columns {
+        let worst = (0..all.len()).max_by_key(|&i| all[i].0).unwrap_or_default();
+        all.remove(worst);
+    }
+    let text: Vec<&str> = all.into_iter().map(|(_, h)| h).collect();
+    vec![(DIM, format!("   {}", text.join("  ")))]
+}
+
+pub struct Screen<'a> {
+    pub status: &'a Status,
+    pub input: Option<&'a str>,
+    pub checking: Option<Duration>,
+    pub error: Option<&'a str>,
+    pub replay: bool,
+    pub last_input: Option<&'a str>,
+    pub selected: Option<usize>,
+    pub help: bool,
+    pub minimal: bool,
+    pub unsaved: bool,
+    // Time since launch while the startup animation runs.
+    pub intro: Option<Duration>,
+    // Phase of the playing bars; it stands still while paused.
+    pub beat: Duration,
+}
+
+impl Screen<'_> {
+    pub fn render(&self, columns: usize, rows: usize, color: bool) -> Vec<String> {
+        let width = columns.min(WIDTH);
+        let help = self.help && self.input.is_none();
+        let mut lines = if help {
+            self.help(width)
+        } else {
+            self.player(width, columns)
+        };
+        if let Some(selected) = self.selected.filter(|_| !help) {
+            lines.extend(self.queue(selected, width, rows));
+        }
+        // The logo stays on top, but gives way rather than cut the screen short.
+        if !self.minimal && columns >= cells(LOGO[0]) && lines.len() + LOGO.len() <= rows {
+            let logo = match self.intro {
+                Some(time) => {
+                    lines.clear();
+                    rising(time)
+                }
+                None => LOGO.map(String::from),
+            };
+            lines.splice(0..0, logo.map(|text| vec![(MAGENTA, text)]));
+        }
+        // A frame taller than the terminal could not be redrawn in place.
+        lines.truncate(rows);
+        lines
+            .into_iter()
+            .map(|line| paint(line, columns, color))
+            .collect()
+    }
+
+    // State on the left, queue position and timer on the right.
+    fn header(style: &'static str, state: String, right: String, width: usize) -> Line {
+        Self::spread(vec![(style, state)], right, width)
+    }
+
+    fn spread(state: Line, right: String, width: usize) -> Line {
+        let used: usize = state.iter().map(|(_, text)| cells(text)).sum();
+        let gap = width.saturating_sub(used + right.len() + 1).max(2);
+        let gap = if right.is_empty() { 0 } else { gap };
+        let mut line = vec![(PLAIN, " ".into())];
+        line.extend(state);
+        line.push((DIM, format!("{}{right}", " ".repeat(gap))));
+        line
+    }
+
+    // A wait: a travelling wave, or the spinner in minimal mode.
+    fn waiting(&self, label: &str, elapsed: Duration) -> Line {
+        if self.minimal {
+            return vec![(YELLOW, format!("{} {label}", spinner(elapsed)))];
+        }
+        let step = step(elapsed) % WAVE.len();
+        let wave = (0..7).map(|i| WAVE[(i + WAVE.len() - step) % WAVE.len()]);
+        vec![(CYAN, wave.collect()), (BOLD, format!("  {label}"))]
+    }
+
+    fn title(text: &str, width: usize) -> Line {
+        vec![(
+            BOLD,
+            format!("   {}", truncate(text, width.saturating_sub(3))),
+        )]
+    }
+
+    fn help(&self, width: usize) -> Vec<Line> {
+        let mode = format!(
+            "minimal mode: {}{}",
+            if self.minimal { "on" } else { "off" },
+            if self.unsaved { " (not saved)" } else { "" }
+        );
+        let mut lines = vec![Self::header(BOLD, "Help".into(), mode, width)];
+        for (key, action) in [
+            ("l", "open a file or link"),
+            ("space", "pause / replay"),
+            ("← →", "seek"),
+            ("s", "stop"),
+            ("n / p", "next / previous track"),
+            ("tab", "queue (↑ ↓ select, enter play)"),
+            ("m", "minimal mode (remembered)"),
+            ("h", "close help"),
+            ("q", "quit"),
+        ] {
+            lines.push(vec![(BOLD, format!("   {key:<7}")), (PLAIN, action.into())]);
+        }
+        lines
+    }
+
+    // A missing program: the exact commands, never cut off, and how to run them.
+    fn offer(&self, offer: &Offer, width: usize, columns: usize) -> Vec<Line> {
+        let (style, state) = match offer.done {
+            Some(true) => (GREEN, "■ Installed"),
+            Some(false) => (RED, "✖ Install failed"),
+            None => (RED, "✖ Error"),
+        };
+        let mut lines = vec![Self::header(style, state.into(), String::new(), width)];
+        lines.push(match offer.done {
+            Some(true) => vec![(
+                PLAIN,
+                "   Press space to retry; if still missing, open a new terminal".into(),
+            )],
+            _ => vec![(RED, format!("   Install {} and check PATH", offer.missing))],
+        });
+        if !offer.commands.is_empty() && offer.done != Some(true) {
+            lines.push(vec![(PLAIN, "   Command to install:".into())]);
+            for argv in &offer.commands {
+                let words: Vec<_> = argv.iter().map(|word| word.to_string_lossy()).collect();
+                let mut rest = words.join(" ");
+                while !rest.is_empty() {
+                    let part = take(&rest, columns.saturating_sub(3).max(2));
+                    if part.is_empty() {
+                        break;
+                    }
+                    rest.drain(..part.len());
+                    lines.push(vec![(BOLD, format!("   {part}"))]);
+                }
+            }
+        }
+        for manual in &offer.manual {
+            lines.push(vec![(PLAIN, format!("   {manual}"))]);
+        }
+        if let Some(error) = self.error {
+            lines.push(vec![(RED, format!("   {error}"))]);
+        }
+        let mut keys = Vec::new();
+        if offer.confirm {
+            lines.push(vec![(YELLOW, "   Run it now?".into())]);
+            keys.extend([(0, "y run"), (1, "any other key cancels")]);
+        } else {
+            if !offer.commands.is_empty() && offer.done != Some(true) {
+                keys.push((1, "i install"));
+            }
+            if self.replay {
+                keys.push((2, "space retry"));
+            }
+            keys.extend([(3, "l open"), (4, "h help"), (0, "q quit")]);
+        }
+        lines.push(hints(keys, width));
+        lines
+    }
+
+    fn player(&self, width: usize, columns: usize) -> Vec<Line> {
+        let status = self.status;
+        if let Some(text) = self.input {
+            // Keep the end of a long input, where typing happens, on screen.
+            let room = width.saturating_sub(12);
+            let mut tail: Vec<char> = Vec::new();
+            let mut used = 0;
+            for c in text.chars().rev() {
+                used += char_cells(c);
+                if used > room {
+                    break;
+                }
+                tail.push(c);
+            }
+            let tail: String = tail.into_iter().rev().collect();
+            return vec![
+                Self::header(BOLD, "Open a file or link".into(), String::new(), width),
+                vec![(PLAIN, format!("   File: {tail}"))],
+                hints(vec![(1, "enter play"), (0, "esc cancel")], width),
+            ];
+        }
+        if let Some(elapsed) = self.checking {
+            return vec![
+                Self::spread(
+                    self.waiting("Checking file", elapsed),
+                    format!("{}s", elapsed.as_secs()),
+                    width,
+                ),
+                Self::title(self.last_input.unwrap_or_default(), width),
+                hints(vec![(1, "s cancel"), (2, "h help"), (0, "q quit")], width),
+            ];
+        }
+
+        // A skipping record, once, as an error appears.
+        let failed = status.failed_at.map(|at| at.elapsed());
+        let confirming = status.offer.as_ref().is_some_and(|offer| offer.confirm);
+        if let Some(time) = failed.filter(|_| !self.minimal && !confirming)
+            && let Some(bars) = STUTTER.get(step(time))
+        {
+            return vec![vec![(PLAIN, "   ".into()), (RED, (*bars).into())]];
+        }
+
+        if let Some(offer) = &status.offer {
+            return self.offer(offer, width, columns);
+        }
+
+        let elapsed = status
+            .since
+            .map(|since| since.elapsed())
+            .unwrap_or_default();
+        let idle = !status.loaded && !status.message.is_empty();
+        let position = match status.position {
+            Some(pos) if status.count > 1 => format!("{} of {}", pos + 1, status.count),
+            _ => String::new(),
+        };
+        let mut lines = Vec::new();
+        if idle {
+            let (style, state, detail) = match status.message {
+                "Ready" => (BOLD, "Ready", "Press l to open a file or link"),
+                "Finished" => (GREEN, "■ Finished", status.previous.as_str()),
+                "Stopped" => (PLAIN, "■ Stopped", status.previous.as_str()),
+                message => (RED, "✖ Error", message),
+            };
+            lines.push(Self::header(style, state.into(), position, width));
+            // Errors are sentences to read in full, not titles to shorten.
+            lines.push(match style {
+                RED => vec![(RED, format!("   {detail}"))],
+                _ => Self::title(detail, width),
+            });
+        } else {
+            let buffering = status.loaded && status.cache && !status.paused;
+            let mut state = if !status.loaded {
+                self.waiting("Loading", elapsed)
+            } else if buffering && self.minimal {
+                self.waiting("Buffering", elapsed)
+            } else if buffering {
+                vec![(CYAN, "… Buffering".into())]
+            } else if status.paused {
+                vec![(YELLOW, "⏸ Paused".into())]
+            } else {
+                vec![(GREEN, "▶ Playing".into())]
+            };
+            let waiting = !status.loaded || buffering;
+            let right = if waiting {
+                format!("{position}  {}s", elapsed.as_secs())
+                    .trim_start()
+                    .to_owned()
+            } else {
+                position
+            };
+            if status.loaded && !self.minimal {
+                let levels = if buffering {
+                    "▁".repeat(5)
+                } else {
+                    levels(self.beat)
+                };
+                // The bars are decoration: the queue position goes first.
+                let used = cells(&state[0].1) + right.len() + levels.chars().count();
+                if used + 5 <= width {
+                    let style = state[0].0;
+                    state.extend([(PLAIN, "  ".into()), (style, levels)]);
+                }
+            }
+            lines.push(Self::spread(state, right, width));
+            lines.push(Self::title(status.display_title(), width));
+            lines.push(if status.loaded {
+                progress(status.elapsed, status.duration, width)
+            } else {
+                vec![(DIM, format!("   {}", "─".repeat(width.saturating_sub(6))))]
+            });
+        }
+        if let Some(error) = self.error {
+            lines.push(vec![(RED, format!("   {error}"))]);
+        }
+
+        let mut keys = Vec::new();
+        if status.loaded {
+            keys.push((
+                1,
+                if status.paused {
+                    "space resume"
+                } else {
+                    "space pause"
+                },
+            ));
+            if status.seekable {
+                keys.push((5, "←→ seek"));
+            }
+        }
+        if self.replay {
+            keys.push((1, "space replay"));
+        }
+        if status.can_next() || status.can_previous() {
+            keys.push((4, "n/p track"));
+        }
+        if status.count > 1 {
+            keys.push((
+                3,
+                if self.selected.is_some() {
+                    "tab close"
+                } else {
+                    "tab queue"
+                },
+            ));
+        }
+        if status.active {
+            keys.push((2, "s stop"));
+        }
+        keys.push((6, "l open"));
+        keys.push((7, "h help"));
+        keys.push((0, "q quit"));
+        lines.push(hints(keys, width));
+        lines
+    }
+
+    fn queue(&self, selected: usize, width: usize, rows: usize) -> Vec<Line> {
+        let status = self.status;
+        let count = status.count as usize;
+        let current = status.position.map(|pos| pos as usize);
+        let head = "   ── Queue · ↑↓ select · enter play ";
+        let rule = "─".repeat(width.saturating_sub(head.chars().count() + 3));
+        let mut lines = vec![vec![(DIM, format!("{head}{rule}"))]];
+        for index in window(selected, count, rows) {
+            let playing = current == Some(index);
+            let title = status
+                .queue
+                .get(&index)
+                // A link's only label is the URL itself, not an entry name.
+                .or_else(|| status.labels.get(index).filter(|_| !status.link))
+                .map(String::as_str)
+                .or_else(|| playing.then(|| status.display_title()))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Track {}", index + 1));
+            let cursor = if index == selected { "›" } else { " " };
+            let mark = if playing { "▶" } else { " " };
+            let head = format!("   {cursor} {mark} {:>3}  ", index + 1);
+            let title = truncate(&title, width.saturating_sub(cells(&head)));
+            let style = match (index == selected, playing) {
+                (true, _) => BOLD,
+                (_, true) => GREEN,
+                _ => PLAIN,
+            };
+            lines.push(vec![(style, head), (style, title)]);
+        }
+        lines
+    }
+}
+
+fn step(time: Duration) -> usize {
+    (time.as_millis() / 100) as usize
+}
+
+fn spinner(elapsed: Duration) -> &'static str {
+    SPINNER[step(elapsed) % SPINNER.len()]
+}
+
+fn bar(level: f64) -> char {
+    BARS[level.round().clamp(0.0, 8.0) as usize]
+}
+
+// Five decorative bars; they don't follow the audio.
+fn levels(beat: Duration) -> String {
+    let t = step(beat) as f64 / 10.0;
+    [(9.0, 0.0), (13.0, 1.7), (7.0, 3.1), (11.0, 0.9), (8.0, 4.2)]
+        .map(|(speed, phase): (f64, f64)| bar(4.5 + 3.5 * (t * speed + phase).sin()))
+        .iter()
+        .collect()
+}
+
+// Two rows of bars rising under the logo's width, before they settle into it.
+fn rising(time: Duration) -> [String; 2] {
+    let t = step(time) as f64 / 10.0;
+    let heights: Vec<f64> = (0..LOGO[0].chars().count())
+        .map(|i| {
+            let swing = 7.0 * (t * 14.0 - i as f64 * 0.6).sin() * (t * 4.0).min(1.0);
+            (8.0 + swing) * ((t + 0.1) * 3.0).min(1.0)
+        })
+        .collect();
+    [8.0, 0.0].map(|floor| heights.iter().map(|height| bar(height - floor)).collect())
+}

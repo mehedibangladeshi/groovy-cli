@@ -1,0 +1,906 @@
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    terminal,
+};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{self, Read, Write},
+    path::Path,
+    process::ExitCode,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+mod config;
+mod install;
+mod mpv;
+mod platform;
+mod view;
+
+// request_id base for queue title lookups; LOAD_ID and commands stay below it.
+const TITLE_ID: u64 = 1000;
+
+fn diagnostic(message: std::fmt::Arguments<'_>) {
+    platform::write_diagnostic(message.to_string().as_bytes());
+}
+
+struct Terminal;
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = terminal::disable_raw_mode();
+        // Output may still be busy with the last frame; retry, but never for long.
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut rest: &[u8] = b"\r\n";
+        while !rest.is_empty() && Instant::now() < deadline {
+            match platform::write_stdout(rest) {
+                Ok(0) => thread::sleep(Duration::from_millis(5)),
+                Ok(written) => rest = &rest[written..],
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+const MAX_PLAYLIST_BYTES: u64 = 64 * 1024;
+const MAX_PLAYLIST_ENTRIES: usize = 64;
+pub enum Source {
+    File(File),
+    Link(String),
+}
+
+type Queue = Vec<(Source, String)>;
+
+fn local_path(text: &str) -> Option<&Path> {
+    if text.is_empty() || !platform::is_local_path(text) || text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(Path::new(text))
+}
+
+fn media_file(path: &Path) -> Option<File> {
+    let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
+    if matches!(
+        extension.to_str(),
+        Some("m3u" | "m3u8" | "pls" | "xspf" | "cue" | "asx" | "edl")
+    ) {
+        return None;
+    }
+    regular_file(path)
+}
+
+fn playlist_media_file(path: &Path) -> Option<File> {
+    let file = media_file(path)?; // Still reject known playlist extensions.
+    // Check a fixed-size signature on the already validated descriptor without
+    // advancing its offset. This is not decoding; mpv still detects corrupt media.
+    let mut header = [0; 12];
+    platform::read_start(&file, &mut header).ok()?;
+    let id3 = header.starts_with(b"ID3")
+        && (2..=4).contains(&header[3])
+        && header[6..10].iter().all(|byte| byte & 0x80 == 0);
+    let mp3 = header[0] == 0xff
+        && header[1] & 0xe6 == 0xe2 // Frame sync and Layer III.
+        && header[1] & 0x18 != 0x08 // Reserved MPEG version.
+        && header[2] & 0xf0 != 0xf0 // Reserved bitrate.
+        && header[2] & 0x0c != 0x0c; // Reserved sample rate.
+    let aac = header[0] == 0xff && header[1] & 0xf6 == 0xf0; // ADTS sync and layer.
+    let wave = matches!(&header[..4], b"RIFF" | b"RF64" | b"RIFX") && &header[8..] == b"WAVE";
+    let aiff = header.starts_with(b"FORM") && matches!(&header[8..], b"AIFF" | b"AIFC");
+    let supported = id3
+        || mp3
+        || aac
+        || wave
+        || aiff
+        || header.starts_with(b"fLaC")
+        || header.starts_with(b"OggS")
+        || &header[4..8] == b"ftyp";
+    supported.then_some(file)
+}
+
+fn regular_file(path: &Path) -> Option<File> {
+    // Check the open descriptor, not a pathname mpv would have to resolve again.
+    let file = platform::open_file(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn is_m3u(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u"))
+}
+
+fn local_input(path: &Path) -> Result<Queue, String> {
+    if !is_m3u(path) {
+        let file = media_file(path).ok_or("Check the local file path")?;
+        return Ok(vec![(Source::File(file), file_name(path))]);
+    }
+
+    let playlist =
+        regular_file(path).ok_or("Check that the .m3u playlist is a readable local file")?;
+    let mut bytes = Vec::new();
+    playlist
+        .take(MAX_PLAYLIST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Cannot read playlist; check the file")?;
+    if bytes.len() as u64 > MAX_PLAYLIST_BYTES {
+        return Err("Playlist exceeds 64 KiB; split it into smaller .m3u files".into());
+    }
+    let contents = std::str::from_utf8(&bytes).map_err(|_| "Save the playlist as UTF-8 text")?;
+    // Windows editors often save UTF-8 with a byte order mark.
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    let base = path.parent().unwrap_or_else(|| Path::new(""));
+    let mut entries = Vec::new();
+    for (index, line) in contents.lines().enumerate() {
+        let entry = line.trim_matches([' ', '\t']);
+        if entry.is_empty() || entry.starts_with('#') {
+            continue;
+        }
+        if entries.len() == MAX_PLAYLIST_ENTRIES {
+            return Err("Playlist exceeds 64 entries; split it into smaller .m3u files".into());
+        }
+        let file = local_path(entry)
+            .and_then(|entry| playlist_media_file(&base.join(entry)))
+            .ok_or_else(|| {
+                format!("Playlist line {}: use a readable local audio file with a supported header (e.g. MP3, FLAC or WAV)", index + 1)
+            })?;
+        entries.push((Source::File(file), file_name(Path::new(entry))));
+    }
+    if entries.is_empty() {
+        return Err("Playlist is empty; add local file paths".into());
+    }
+    Ok(entries)
+}
+
+fn link_url(text: &str) -> Option<&str> {
+    let (scheme, rest) = text.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    if text.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('\\') {
+        return None;
+    }
+    let host_port = authority.rsplit('@').next()?;
+    let port = if let Some(literal) = host_port.strip_prefix('[') {
+        let (host, suffix) = literal.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        if suffix.is_empty() {
+            ""
+        } else {
+            suffix.strip_prefix(':')?
+        }
+    } else {
+        let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
+        if host.is_empty() || host.contains(['[', ']']) {
+            return None;
+        }
+        port
+    };
+    port.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then_some(text)
+}
+
+fn input_queue(text: &str) -> Result<Queue, String> {
+    if let Some(path) = local_path(text) {
+        return local_input(path);
+    }
+    if let Some(url) = link_url(text) {
+        return Ok(vec![(Source::Link(url.to_owned()), url.to_owned())]);
+    }
+    if text.contains("://") {
+        Err("Unsupported link; use an http(s) URL or a local path".into())
+    } else {
+        Err("Check the local file path".into())
+    }
+}
+
+fn clock(seconds: f64) -> String {
+    let n = seconds as u64;
+    format!("{:02}:{:02}", n / 60, n % 60)
+}
+
+#[derive(Default)]
+struct Status {
+    title: Option<String>,
+    // mpv's media-title; used for web items when no tag title exists.
+    media: Option<String>,
+    // Display labels only; mpv tracks the queue and its current position.
+    labels: Vec<String>,
+    position: Option<u64>,
+    count: u64,
+    elapsed: f64,
+    duration: Option<f64>,
+    loaded: bool,
+    paused: bool,
+    seekable: bool,
+    link: bool,
+    cache: bool,
+    // A player process exists (possibly idle after Finished).
+    active: bool,
+    // Start of the current loading or buffering wait.
+    since: Option<Instant>,
+    message: &'static str,
+    // Queue titles by index, fetched only for rows that were on screen.
+    queue: HashMap<usize, String>,
+    // Title kept for the Finished and Stopped screens.
+    previous: String,
+    // A missing program and how to install it.
+    offer: Option<install::Offer>,
+    // When the error screen first appeared.
+    failed_at: Option<Instant>,
+}
+
+impl Status {
+    fn update(&mut self, event: Value) {
+        let data = &event["data"];
+        if let Some(index) = event["request_id"]
+            .as_u64()
+            .and_then(|id| id.checked_sub(TITLE_ID))
+        {
+            if let Some(title) = data.as_str().filter(|s| !s.trim().is_empty()) {
+                self.queue.insert(index as usize, title.to_owned());
+            }
+            return;
+        }
+        match event["event"].as_str() {
+            Some("start-file") => {
+                self.loaded = false;
+                self.cache = false;
+                self.title = None;
+                self.media = None;
+                self.since = Some(Instant::now());
+                self.message = "";
+                self.failed_at = None;
+            }
+            Some("file-loaded") => self.loaded = true,
+            Some("end-file") => {
+                if event["reason"] == "eof" {
+                    self.previous = self.display_title().to_owned();
+                }
+                // A redirect replaces the queue, so its cached titles are stale.
+                if event["reason"] == "redirect" {
+                    self.queue.clear();
+                }
+                self.loaded = false;
+                // Never carry an earlier queue item's title into the next one.
+                self.title = None;
+                self.media = None;
+                self.message = match event["reason"].as_str() {
+                    // Between queue items mpv starts the next one; show it as loading.
+                    Some("eof") if self.can_next() => {
+                        self.since = Some(Instant::now());
+                        ""
+                    }
+                    Some("eof") => "Finished",
+                    Some("stop" | "redirect") => "",
+                    _ if self.link => "Cannot play link; check URL and yt-dlp",
+                    _ => "Cannot play file; check audio format",
+                };
+            }
+            Some("property-change") => match event["name"].as_str() {
+                Some("metadata/by-key/title") => {
+                    self.title = data
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned);
+                }
+                Some("media-title") => {
+                    self.media = data
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned);
+                }
+                Some("playlist-pos") => self.position = data.as_u64(),
+                Some("playlist-count") => self.count = data.as_u64().unwrap_or_default(),
+                Some("time-pos") => self.elapsed = data.as_f64().unwrap_or_default(),
+                Some("seekable") => self.seekable = data == true,
+                Some("pause") => self.paused = data == true,
+                Some("paused-for-cache") => {
+                    let buffering = data == true;
+                    if buffering && !self.cache {
+                        self.since = Some(Instant::now());
+                    }
+                    self.cache = buffering;
+                }
+                Some("duration") => self.duration = data.as_f64(),
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+
+    // Whether the error screen is up.
+    fn failed(&self) -> bool {
+        self.offer.is_some()
+            || !self.loaded && !matches!(self.message, "" | "Ready" | "Finished" | "Stopped")
+    }
+
+    fn can_next(&self) -> bool {
+        self.position
+            .is_some_and(|pos| pos < self.count.saturating_sub(1))
+    }
+
+    fn can_previous(&self) -> bool {
+        self.position.is_some_and(|pos| pos > 0 && pos < self.count)
+    }
+
+    fn ended(&self) -> bool {
+        !self.loaded && !self.can_next() && matches!(self.message, "Finished" | "Stopped")
+    }
+
+    // Tag title, then mpv's web title, then the queue entry or input label.
+    fn display_title(&self) -> &str {
+        let position = self.position.unwrap_or_default() as usize;
+        self.title
+            .as_deref()
+            // Before loading, mpv reports the URL's tail as the title; skip that.
+            .or(self.media.as_deref().filter(|media| {
+                self.link && !self.labels.first().is_some_and(|url| url.ends_with(media))
+            }))
+            .or_else(|| self.queue.get(&position).map(String::as_str))
+            .or_else(|| {
+                self.labels
+                    .get(position)
+                    .or_else(|| self.labels.first())
+                    .map(String::as_str)
+            })
+            .unwrap_or_default()
+    }
+}
+
+const USAGE: &str = "Usage: groovy-cli [--color | --no-color] [--minimal] [-h | --help]\n";
+
+const HELP: &str = "
+Options:
+  --color       use color, even if NO_COLOR is set
+  --no-color    no color
+  --minimal     minimal mode for this run (or GROOVY_MINIMAL=1)
+  -h, --help    show this help
+
+Keys:
+  l        open a file or link
+  space    pause / replay
+  ← →      seek
+  s        stop
+  n / p    next / previous track
+  tab      queue (↑ ↓ select, enter play)
+  m        minimal mode (remembered)
+  h        help on / off (esc also closes)
+  q        quit
+";
+
+fn main() -> ExitCode {
+    // NO_COLOR (https://no-color.org) sets the default; the flags override it.
+    let mut color = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+    let mut minimal = std::env::var_os("GROOVY_MINIMAL").is_some_and(|value| value == "1");
+    for arg in std::env::args_os().skip(1) {
+        match arg.to_str() {
+            Some("--color") => color = true,
+            Some("--no-color") => color = false,
+            Some("--minimal") => minimal = true,
+            Some("-h" | "--help") => {
+                // A closed pipe (`groovy-cli -h | head`) is not an error.
+                let _ = write!(io::stdout(), "{USAGE}{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            _ => {
+                diagnostic(format_args!("{USAGE}"));
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match run(color, minimal || config::minimal()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            diagnostic(format_args!("Error: {error}\n"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn begin_check(text: String) -> Result<mpsc::Receiver<Result<Queue, String>>, String> {
+    check_input(move || input_queue(&text)).map_err(|_| "Cannot start file check; retry".into())
+}
+
+fn lost_mpv(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("Lost mpv IPC: {error}"))
+}
+
+fn check_input(
+    job: impl FnOnce() -> Result<Queue, String> + Send + 'static,
+) -> io::Result<mpsc::Receiver<Result<Queue, String>>> {
+    let (send, result) = mpsc::sync_channel(1);
+    // File/map/playlist I/O can stall on an authorized mount. The UI owns
+    // only the receiver and never waits for or joins a stalled preflight.
+    thread::Builder::new().spawn(move || {
+        let _ = send.send(job());
+    })?;
+    Ok(result)
+}
+
+// Windows delivers Alt codes and pasted characters missing from the keyboard
+// layout only as a release. An ordinary release follows its press, though its
+// character can differ (Shift let go first), so any outstanding press claims it.
+#[cfg(any(windows, test))]
+fn accept_key(kind: KeyEventKind, code: KeyCode, held: &mut Vec<char>) -> bool {
+    let KeyCode::Char(c) = code else {
+        return kind != KeyEventKind::Release;
+    };
+    if kind != KeyEventKind::Release {
+        if !held.contains(&c) {
+            held.push(c);
+        }
+        return true;
+    }
+    let pressed = held.iter().position(|&down| down == c);
+    match pressed.or(held.len().checked_sub(1)) {
+        Some(index) => {
+            held.remove(index);
+            false
+        }
+        None => true,
+    }
+}
+
+// How long the confirm prompt must be on screen before `y` counts, so that
+// pasted or buffered keys can't run an installer.
+const CONFIRM_DELAY: Duration = Duration::from_millis(300);
+
+#[cfg(not(windows))]
+fn pressed(key: KeyEvent, _held: &mut [char]) -> bool {
+    key.kind != KeyEventKind::Release
+}
+
+#[cfg(windows)]
+fn pressed(key: KeyEvent, held: &mut Vec<char>) -> bool {
+    accept_key(key.kind, key.code, held)
+}
+
+// Discards the input already waiting; true if any of it was typed. Only call
+// while the key reader is parked.
+#[cfg_attr(not(windows), allow(clippy::ptr_arg))] // Windows grows it.
+fn drain_input(held: &mut Vec<char>) -> io::Result<bool> {
+    let mut typed = false;
+    while event::poll(Duration::ZERO)? {
+        match event::read()? {
+            Event::Key(key) => typed |= pressed(key, held),
+            Event::Paste(_) => typed = true,
+            _ => (),
+        }
+    }
+    Ok(typed)
+}
+
+fn run(color: bool, mut minimal: bool) -> io::Result<()> {
+    // Declared first so it outlives the terminal guard; released for installers.
+    let mut stdout = Some(platform::nonblocking_stdout()?);
+    platform::install_shutdown_handlers()?;
+    terminal::enable_raw_mode()?;
+    let _terminal = Terminal;
+    // Native single-line paste arrives as keys; don't enable an emulator
+    // mode that needs a reset write after the output queue has filled.
+    let mut frame = Vec::new();
+    let mut written = 0;
+    let (send_event, events) = mpsc::sync_channel(1);
+    // The reader touches the terminal only when asked for the next event, so
+    // it can't take an installer's (or sudo's) input.
+    let (ask, asked) = mpsc::sync_channel(1);
+    let mut reading = false;
+    // Crossterm's Mio reader can spin on a hung-up tty. Keep it off the
+    // cleanup thread and don't join it on exit. Only this thread reads keys.
+    thread::Builder::new().spawn(move || {
+        while asked.recv().is_ok() {
+            let event = event::read();
+            let failed = event.is_err();
+            if send_event.send(event).is_err() || failed {
+                break;
+            }
+        }
+    })?;
+    let mut input: Option<String> = None;
+    // Keys awaiting their release; only Windows needs them.
+    let mut held = Vec::new();
+    // When the confirm prompt was fully written.
+    let mut confirm_shown: Option<Instant> = None;
+    let mut input_error: Option<String> = None;
+    let mut last_input: Option<String> = None;
+    let mut checking_since = Instant::now();
+    let mut preflight: Option<mpsc::Receiver<Result<Queue, String>>> = None;
+    let mut player: Option<mpv::Player> = None;
+    let mut status = Status {
+        message: "Ready",
+        ..Default::default()
+    };
+    let mut last = String::new();
+    let mut rows_drawn = 0;
+    // Selected queue row while the queue is open.
+    let mut selected: Option<usize> = None;
+    let mut requested = HashSet::new();
+    let mut requested_count = 0;
+    let mut help = false;
+    // The last minimal mode toggle could not be saved.
+    let mut unsaved = false;
+    let started = Instant::now();
+    // The startup animation; any key ends it.
+    let mut intro = true;
+    let mut beat = Duration::ZERO;
+    while !platform::shutdown_requested() && !platform::terminal_gone() {
+        let mut delay = Duration::from_millis(50);
+        if let Some(p) = &mut player {
+            match p.event() {
+                Ok(Some(event)) => {
+                    status.update(event);
+                    delay = Duration::ZERO;
+                }
+                Ok(None) => (),
+                Err(error) => {
+                    let message = match error.kind() {
+                        io::ErrorKind::TimedOut if status.link => {
+                            "Loading timed out; check link and network"
+                        }
+                        io::ErrorKind::TimedOut => "Loading timed out; retry file",
+                        io::ErrorKind::InvalidInput if status.link => {
+                            "Cannot load link; check URL and yt-dlp"
+                        }
+                        io::ErrorKind::InvalidInput => "Cannot load file; check audio format",
+                        io::ErrorKind::InvalidData => "Lost mpv; retry file",
+                        _ => return Err(lost_mpv(error)),
+                    };
+                    mpv::Player::stop(&mut player)?;
+                    status.loaded = false;
+                    status.active = false;
+                    status.message = message;
+                }
+            }
+        }
+        if let Some(result) = &preflight {
+            let checked = match result.try_recv() {
+                Ok(checked) => Some(checked),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Cannot check file; retry".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(checked) = checked {
+                preflight = None;
+                match checked {
+                    Ok(entries) => {
+                        let link = entries
+                            .iter()
+                            .any(|(source, _)| matches!(source, Source::Link(_)));
+                        let (sources, labels): (Vec<Source>, Vec<String>) =
+                            entries.into_iter().unzip();
+                        mpv::Player::stop(&mut player)?;
+                        selected = None;
+                        requested_count = 0;
+                        status = Status {
+                            labels,
+                            link,
+                            ..Default::default()
+                        };
+                        // mpv starts without yt-dlp and then can't load the link.
+                        if link && platform::find_tool("yt-dlp").is_none() {
+                            let mpv = platform::find_tool("mpv").is_none();
+                            status.offer = Some(install::Offer::new(mpv, true));
+                        } else {
+                            let sources = sources.into_iter().map(Into::into).collect();
+                            match mpv::Player::open(sources) {
+                                Ok(p) => {
+                                    player = Some(p);
+                                    status.active = true;
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                    status.offer = Some(install::Offer::new(true, false));
+                                }
+                                Err(_) => status.message = "Cannot start mpv; check installation",
+                            }
+                        }
+                    }
+                    Err(error) => input_error = Some(error),
+                }
+            }
+        }
+        let (columns, rows) = view::terminal_size();
+        let count = status.count as usize;
+        if count < 2 {
+            selected = None;
+        }
+        selected = selected.map(|row| row.min(count - 1));
+        let window = selected.map(|row| view::window(row, count, rows));
+        // A changed length means the indices moved: forget what was fetched.
+        if requested_count != count {
+            requested_count = count;
+            requested.clear();
+            status.queue.clear();
+        }
+        // Ask only after a file loaded, when a link's list has been expanded.
+        if let (Some(window), Some(p), true) = (window.clone(), &mut player, status.loaded) {
+            for index in window {
+                if requested.insert(index) {
+                    let property = format!("playlist/{index}/title");
+                    p.get(property, TITLE_ID + index as u64).map_err(lost_mpv)?;
+                }
+            }
+        }
+        if status.failed() {
+            status.failed_at.get_or_insert_with(Instant::now);
+        }
+        intro &= !minimal && started.elapsed() < view::INTRO;
+        if !status.paused {
+            beat = started.elapsed();
+        }
+        let screen = view::Screen {
+            status: &status,
+            input: input.as_deref(),
+            checking: preflight.as_ref().map(|_| checking_since.elapsed()),
+            error: input_error.as_deref(),
+            replay: (status.ended() || status.offer.is_some()) && last_input.is_some(),
+            last_input: last_input.as_deref(),
+            selected,
+            help,
+            minimal,
+            unsaved,
+            intro: intro.then(|| started.elapsed()),
+            beat,
+        };
+        let lines = screen.render(columns, rows, color);
+        let text = lines.join("\r\n");
+        // Keep at most one frame in flight. Finish it before rendering the
+        // latest state, since it can end mid-escape or mid-UTF-8 character.
+        if text != last && written == frame.len() {
+            frame.clear();
+            // Redraw in place: back to the first line, then clear downwards.
+            if rows_drawn > 1 {
+                write!(frame, "\x1b[{}A", rows_drawn - 1)?;
+            }
+            write!(frame, "\r\x1b[J{text}")?;
+            written = 0;
+            rows_drawn = lines.len();
+            last.clone_from(&text);
+        }
+        if written < frame.len() {
+            written += platform::write_stdout(&frame[written..])?;
+        }
+        if status.offer.as_ref().is_some_and(|offer| offer.confirm)
+            && written == frame.len()
+            && text == last
+        {
+            confirm_shown.get_or_insert_with(Instant::now);
+        }
+        if !reading {
+            reading = ask.send(()).is_ok();
+        }
+        let event = match events.recv_timeout(delay) {
+            Ok(event) => {
+                reading = false;
+                event?
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let key = match event {
+            Event::Key(key) if pressed(key, &mut held) => key,
+            Event::Paste(text) => {
+                intro = false;
+                if let Some(input) = &mut input {
+                    input.push_str(&text);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        intro = false;
+        // In raw mode Ctrl-C arrives as a key, not as SIGINT.
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            break;
+        }
+        if let Some(offer) = status.offer.as_mut().filter(|offer| offer.confirm) {
+            offer.confirm = false;
+            let chord = KeyModifiers::CONTROL | KeyModifiers::ALT;
+            if !matches!(key.code, KeyCode::Char('y' | 'Y'))
+                || key.modifiers.intersects(chord)
+                || confirm_shown.is_none_or(|shown| shown.elapsed() < CONFIRM_DELAY)
+            {
+                continue;
+            }
+            // Finish the frame in flight, then give the child an ordinary,
+            // blocking terminal.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while written < frame.len() && Instant::now() < deadline {
+                written += platform::write_stdout(&frame[written..])?;
+                thread::sleep(Duration::from_millis(1));
+            }
+            terminal::disable_raw_mode()?;
+            drop(stdout.take());
+            offer.done = Some(offer.run());
+            stdout = Some(platform::nonblocking_stdout()?);
+            terminal::enable_raw_mode()?;
+            // Don't replay what was typed during the install. A hung-up
+            // terminal would never finish polling, so skip it when closing.
+            if !platform::shutdown_requested() && !platform::terminal_gone() {
+                drain_input(&mut held)?;
+                held.clear();
+            }
+            // Redraw below the installer's output.
+            frame.clear();
+            written = 0;
+            rows_drawn = 0;
+            last.clear();
+            continue;
+        }
+        match (&mut input, key.code) {
+            (None, KeyCode::Char('q' | 'Q')) => break,
+            (None, KeyCode::Char('h' | 'H')) => help = !help,
+            (None, KeyCode::Char('m' | 'M')) => {
+                minimal = !minimal;
+                unsaved = config::remember_minimal(minimal).is_err();
+            }
+            (None, KeyCode::Esc) if help => help = false,
+            // Help hides the screen, so no other key may act on it.
+            (None, _) if help => (),
+            (None, KeyCode::Char('l' | 'L')) if preflight.is_none() => {
+                input_error = None;
+                input = Some(String::new());
+            }
+            (None, KeyCode::Char('s' | 'S')) if player.is_some() || preflight.is_some() => {
+                preflight = None;
+                input_error = None;
+                mpv::Player::stop(&mut player)?;
+                let previous = if status.ended() || status.message.is_empty() {
+                    let title = status.display_title();
+                    if title.is_empty() {
+                        status.previous
+                    } else {
+                        title.to_owned()
+                    }
+                } else {
+                    String::new()
+                };
+                status = Status {
+                    previous,
+                    message: "Stopped",
+                    ..Default::default()
+                };
+            }
+            (None, KeyCode::Char('i' | 'I')) if preflight.is_none() => {
+                if let Some(offer) = &mut status.offer
+                    && !offer.commands.is_empty()
+                    && offer.done != Some(true)
+                    && !drain_input(&mut held)?
+                {
+                    offer.confirm = true;
+                    confirm_shown = None;
+                }
+            }
+            (None, KeyCode::Char(' '))
+                if (status.ended() || status.offer.is_some()) && preflight.is_none() =>
+            {
+                let Some(text) = last_input.clone() else {
+                    continue;
+                };
+                input_error = None;
+                match begin_check(text) {
+                    Ok(result) => {
+                        preflight = Some(result);
+                        checking_since = Instant::now();
+                    }
+                    Err(error) => input_error = Some(error),
+                }
+            }
+            (None, KeyCode::Tab) if status.count > 1 => {
+                selected = match selected {
+                    Some(_) => None,
+                    None => Some(status.position.unwrap_or_default() as usize),
+                };
+            }
+            (None, KeyCode::Esc) => selected = None,
+            (None, KeyCode::Up) => selected = selected.map(|row| row.saturating_sub(1)),
+            (None, KeyCode::Down) => selected = selected.map(|row| row + 1),
+            (None, code) => {
+                let command = match code {
+                    KeyCode::Char(' ') if status.loaded => serde_json::json!(["cycle", "pause"]),
+                    KeyCode::Left if status.loaded && status.seekable => {
+                        serde_json::json!(["seek", -5, "relative"])
+                    }
+                    KeyCode::Right if status.loaded && status.seekable => {
+                        serde_json::json!(["seek", 5, "relative"])
+                    }
+                    KeyCode::Char('n' | 'N') if status.can_next() => {
+                        serde_json::json!(["playlist-next", "weak"])
+                    }
+                    KeyCode::Char('p' | 'P') if status.can_previous() => {
+                        serde_json::json!(["playlist-prev", "weak"])
+                    }
+                    KeyCode::Enter if selected.is_some() => {
+                        serde_json::json!(["playlist-play-index", selected])
+                    }
+                    _ => continue,
+                };
+                if let Some(p) = &mut player {
+                    input_error = None;
+                    p.command(command).map_err(lost_mpv)?;
+                }
+            }
+            (Some(_), KeyCode::Esc) => input = None,
+            (Some(text), KeyCode::Backspace) => {
+                text.pop();
+            }
+            (Some(text), KeyCode::Char(c)) if !c.is_control() => text.push(c),
+            (Some(_), KeyCode::Enter) => {
+                let text = input.take().unwrap();
+                last_input = Some(text.clone());
+                match begin_check(text) {
+                    Ok(result) => {
+                        preflight = Some(result);
+                        checking_since = Instant::now();
+                    }
+                    Err(error) => input_error = Some(error),
+                }
+            }
+            _ => (),
+        }
+    }
+    mpv::Player::stop(&mut player)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unpressed_char_releases_are_typed() {
+        use KeyEventKind::{Press, Release};
+        let mut held = Vec::new();
+        let mut key = |kind, c| accept_key(kind, KeyCode::Char(c), &mut held);
+        assert!(key(Release, 'é')); // Alt code: no press.
+        assert!(key(Press, 'a') && key(Press, 'a') && key(Press, 'b'));
+        assert!(!key(Release, 'a') && !key(Release, 'b'));
+        assert!(key(Press, '!'));
+        assert!(!key(Release, '1')); // Shift was let go first.
+        assert!(key(Release, 'é'));
+        assert!(!accept_key(Release, KeyCode::Enter, &mut held));
+    }
+
+    #[test]
+    fn playlist_may_start_with_a_byte_order_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.wav"), b"RIFF\0\0\0\0WAVE").unwrap();
+        let list = dir.path().join("list.m3u");
+        std::fs::write(&list, "\u{feff}a.wav\r\n").unwrap();
+        assert_eq!(local_input(&list).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_stalled_preflight_can_be_abandoned() {
+        let bound = Duration::from_secs(3);
+        let (started, active) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let (finish, finished) = mpsc::channel();
+        let result = check_input(move || {
+            started.send(()).unwrap();
+            // Stand in for a stalled filesystem call, with a failure deadline.
+            stalled.recv_timeout(bound).unwrap();
+            finish.send(()).unwrap();
+            Ok(Vec::new())
+        })
+        .unwrap();
+        active.recv_timeout(bound).unwrap();
+        assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(result); // Exercise the exit path while the job is still stalled.
+        release.send(()).unwrap();
+        finished.recv_timeout(bound).unwrap();
+    }
+}

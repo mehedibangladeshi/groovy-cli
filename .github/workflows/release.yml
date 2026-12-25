@@ -1,0 +1,104 @@
+name: test and release
+
+# Tests run on every push and pull request. A v* tag also builds the release
+# archives and publishes a GitHub release.
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+
+# Project name: change it here (the repository comes from the run context).
+env:
+  NAME: groovy-cli
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          # Oldest supported Ubuntu images, to keep the required glibc low.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          # The PTY tests are Unix-only, so Windows runs none of them.
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "${{ matrix.target }}"
+
+      - name: Test
+        run: cargo test --locked --target "${{ matrix.target }}"
+
+      - name: Build and package
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # No separate Visual C++ runtime needed on the user's machine.
+            export RUSTFLAGS='-C target-feature=+crt-static'
+          fi
+          cargo build --release --locked --target "${{ matrix.target }}"
+          mkdir package dist
+          cp LICENSE README.md package/
+          asset="$NAME-${{ matrix.target }}"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp "target/${{ matrix.target }}/release/$NAME.exe" package/
+            (cd package && 7z a "../dist/$asset.zip" "$NAME.exe" LICENSE README.md)
+          else
+            cp "target/${{ matrix.target }}/release/$NAME" package/
+            tar -czf "dist/$asset.tar.gz" -C package "$NAME" LICENSE README.md
+          fi
+
+      - uses: actions/upload-artifact@v7
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          count=$(find . -type f -name "$NAME-*" | wc -l)
+          test "$count" -eq 5
+          sha256sum "$NAME"-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
