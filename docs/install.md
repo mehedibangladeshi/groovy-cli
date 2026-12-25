@@ -100,7 +100,7 @@ Run `groovy-cli` in a terminal (stdout must be a TTY). Press **L**, paste a link
 | M | Toggle minimal mode (remembered) |
 | Q / Ctrl-C | Stop playback and exit |
 
-The player redraws a few lines below your prompt and leaves scrollback alone. Narrow terminals shorten titles and drop the less important key hints.
+The player takes the whole screen (the terminal's alternate screen) and draws from the top left; quitting brings back your previous screen and scrollback untouched. The cursor is hidden except while you type a file or link. An install you confirm runs on the normal screen, then the player returns and reports the result; the installer's full output is there after you quit. Narrow terminals shorten titles and drop the less important key hints.
 
 Color follows your terminal's 16-color theme. Turn it off with `--no-color` or the `NO_COLOR` environment variable; `--color` overrides `NO_COLOR`. Icons and words carry the same meaning without color.
 

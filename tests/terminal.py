@@ -22,6 +22,10 @@ LINK = 'https://media.example.test/watch?v=Fixture_001'
 LINK_TIMEOUT_ENV = 'GROOVY_DEBUG_LINK_TIMEOUT_MS'
 LOGO = ['▄▀▀ █▀▄ ▄▀▄ ▄▀▄ █ █ ▀▄▀', '▀▄█ █▀▄ ▀▄▀ ▀▄▀ ▀▄▀  █ ']
 STUTTER = ['▆▃▇▅▄', '▂▆▃▇▁', '▁▃▁▂▁']
+# Alternate screen with the cursor hidden, and the way back.
+ENTER = b'\x1b[?1049h\x1b[?25l'
+LEAVE = b'\x1b[?25h\x1b[?1049l'
+SHOW, HIDE = b'\x1b[?25h', b'\x1b[?25l'
 
 
 def claim_terminal():
@@ -128,7 +132,8 @@ class Terminal(unittest.TestCase):
 
     def frames(self, data=None):
         text = bytes(self.output if data is None else data).decode('utf-8', 'ignore')
-        return [re.sub(r'(\x1b\[\d+A)?\r$', '', f) for f in text.split('\x1b[J')[1:]]
+        # A frame ends where the input line is redrawn or a mode changes.
+        return [re.split(r'\x1b\[(?:\d+;1H|\?)', f)[0] for f in text.split('\x1b[J')[1:]]
 
     def shows(self, state, title='', right='', timeout=4):
         """Wait for a frame with state and right-hand text on line 1, title on line 2.
@@ -154,10 +159,26 @@ class Terminal(unittest.TestCase):
     def send(self, keys):
         os.write(self.master, keys.encode())
 
+    def wait_exit(self, timeout=3):
+        """Wait for the CLI while reading its output, as a terminal does."""
+        deadline = time.monotonic() + timeout
+        while self.master is not None and self.cli.poll() is None and time.monotonic() < deadline:
+            self.read_for(0.02)
+        return self.cli.wait(timeout=max(0, deadline - time.monotonic()))
+
     def quit(self):
         self.send('q')
-        self.assertEqual(self.cli.wait(timeout=3), 0)
+        self.assertEqual(self.wait_exit(), 0)
         self.assertEqual(termios.tcgetattr(self.slave), self.before)
+        self.assertEqual(self.after_leave(), b'')
+
+    def after_leave(self):
+        """What was printed after the app last left the alternate screen."""
+        self.drain_output()
+        _, left, rest = bytes(self.output).rpartition(LEAVE)
+        self.assertTrue(left, 'the alternate screen was not left')
+        self.assertNotIn(b'\x1b', rest)
+        return rest
 
     def fake(self):
         mpv = self.root / 'mpv'
@@ -268,8 +289,8 @@ class Terminal(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f'extractor {pid} was not cleaned up')
 
-    def assert_exited(self, pid, *, terminal_survives=True, returncode=0):
-        code = self.cli.wait(timeout=3)
+    def assert_exited(self, pid, *, terminal_survives=True, returncode=0, stderr=True):
+        code = self.wait_exit()
         if terminal_survives:
             self.assertEqual(code, returncode)
         else:
@@ -279,6 +300,11 @@ class Terminal(unittest.TestCase):
             os.kill(pid, 0)
         if terminal_survives:
             self.assertEqual(termios.tcgetattr(self.slave), self.before)
+            rest = self.after_leave()
+            if returncode and stderr:
+                self.assertIn(b'Error: ', rest)  # Readable on the user's screen.
+            else:
+                self.assertEqual(rest, b'')
 
     def test_keyboard_interrupt(self):
         (self.root / 'linger-on-eof').touch()
@@ -293,6 +319,130 @@ class Terminal(unittest.TestCase):
         pid = self.live_player()
         self.cli.send_signal(signal.SIGINT)
         self.assert_exited(pid)
+
+    def signalled(self, number):
+        (self.root / 'linger-on-eof').touch()
+        self.playing()
+        pid = self.live_player()
+        self.cli.send_signal(number)
+        self.assert_exited(pid)
+
+    def test_sigterm(self):
+        self.signalled(signal.SIGTERM)
+
+    def test_sighup(self):
+        self.signalled(signal.SIGHUP)
+
+    def test_panic_message_is_on_the_normal_screen(self):
+        self.extra_env['GROOVY_DEBUG_PANIC'] = '1'
+        self.load()
+        self.assertEqual(self.wait_exit(), 101)
+        pid = int((self.root / 'pid').read_text())
+        self.assertIn(b'debug panic', self.after_leave())
+        self.assertEqual(self.output.count(LEAVE), 1)
+        self.assertEqual(termios.tcgetattr(self.slave), self.before)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_signal_before_the_first_write_does_not_leave(self):
+        if sys.platform == 'linux':
+            # A full queue can still find room here; suspended output takes nothing.
+            termios.tcflow(self.slave, termios.TCOOFF)
+            self.addCleanup(termios.tcflow, self.slave, termios.TCOON)
+        else:
+            flood = os.open(os.ttyname(self.slave), os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            self.addCleanup(os.close, flood)
+            fill_output(flood)
+        self.cli = subprocess.Popen(
+            [CLI], cwd=self.root, env=dict(os.environ, **self.home_env, PATH=str(self.root)),
+            stdin=self.slave, stdout=self.slave, stderr=self.slave, start_new_session=True)
+        self.addCleanup(self.stop, self.cli)
+        deadline = time.monotonic() + 3
+        while termios.tcgetattr(self.slave) == self.before:  # Handlers are in place.
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        time.sleep(0.1)
+        self.cli.send_signal(signal.SIGTERM)
+        time.sleep(0.15)  # Still no room while the app is leaving.
+        if sys.platform == 'linux':
+            termios.tcflow(self.slave, termios.TCOON)
+        self.assertEqual(self.wait_exit(), 0)
+        self.drain_output()
+        self.assertNotIn(b'\x1b[?1049', self.output)
+
+    def test_runs_on_the_alternate_screen(self):
+        self.launch()
+        self.read_for(1)
+        self.assertTrue(self.output.startswith(ENTER), self.output[:40])
+        self.assertIn(b'\x1b[H\x1b[J', self.output)  # Drawn from the top left.
+        self.assertNotIn(b'\x1b[?1049l', self.output)
+        self.assertNotIn(SHOW, self.output)
+        self.quit()
+        self.assertEqual(self.output.count(b'\x1b[?1049h'), 1)
+        self.assertEqual(self.output.count(b'\x1b[?1049l'), 1)
+        self.assertTrue(self.output.endswith(LEAVE))
+
+    def test_cursor_shows_only_on_the_input_screen(self):
+        for args, row in (([], 4), (['--minimal'], 2)):
+            with self.subTest(args=args):
+                self.forget()
+                self.launch(args=args)
+                self.read_for(1)
+                self.assertNotIn(SHOW, self.output)
+                self.send('labé')
+                self.expect('File: abé')
+                self.read_for(0.3)
+                # The input line is written last, so the cursor ends after the text.
+                end = f'\x1b[{row};1H   File: abé'.encode() + SHOW
+                self.assertTrue(self.output.endswith(end), self.output[-80:])
+                self.send('\x1b')
+                self.expect('Ready')
+                self.read_for(0.3)
+                self.assertGreater(self.output.rfind(HIDE), self.output.rfind(SHOW))
+                self.quit()
+
+    def test_resize_redraws_from_a_clear_screen(self):
+        self.launch(args=['--minimal'])
+        self.assert_silent()
+        for size in ((200, 30), (60, 30)):
+            self.output.clear()
+            self.resize(*size)
+            self.read_for(0.4)
+            self.assertEqual(self.output.count(b'\x1b[H\x1b[J'), 1, self.output)
+            self.assert_silent()
+        self.quit()
+
+    def test_exit_sequences_wait_for_a_full_pty(self):
+        self.launch()
+        self.read_for(1)
+        flood = os.open(os.ttyname(self.slave), os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        self.addCleanup(os.close, flood)
+        fill_output(flood)
+        self.send('\x03')
+        time.sleep(0.15)  # Full while the app is leaving.
+        self.assertEqual(self.wait_exit(), 0)
+        self.drain_output()
+        self.assertTrue(self.output.endswith(LEAVE), self.output[-80:])
+
+    def assert_on_normal_screen(self, text):
+        before = bytes(self.output[:self.output.rindex(text)])
+        self.assertGreater(before.rfind(LEAVE), before.rfind(ENTER))
+
+    def test_signal_during_install_does_not_return_to_the_app(self):
+        self.fake_manager()
+        (self.root / 'empty.mp3').touch()
+        self.launch()
+        self.send('lempty.mp3\r')
+        self.expect('i install')
+        self.confirm()
+        self.expect('Password:')
+        self.cli.send_signal(signal.SIGTERM)
+        self.send('\r')
+        self.assertEqual(self.wait_exit(), 0)
+        self.assertEqual(termios.tcgetattr(self.slave), self.before)
+        self.drain_output()
+        self.assert_on_normal_screen(b'Password:')
+        self.assertNotIn(b'\x1b', self.output[self.output.rindex(b'Password:'):])
 
     def test_terminal_close(self):
         (self.root / 'linger-on-eof').touch()
@@ -378,6 +528,7 @@ class Terminal(unittest.TestCase):
         self.assertFalse((self.root / 'pid').exists())
         self.assertEqual(termios.tcgetattr(self.slave), self.before)
         self.drain_output()
+        self.assertNotIn(b'\x1b', self.output)
         self.assertIn(b'output must be a terminal', self.output)
 
     def test_ipc_loss_skips_nonterminal_stderr(self):
@@ -386,7 +537,7 @@ class Terminal(unittest.TestCase):
             self.playing(stderr=redirected)
             pid = self.live_player()
             (self.root / 'disconnect').touch()
-            self.assert_exited(pid, returncode=1)
+            self.assert_exited(pid, returncode=1, stderr=False)
         self.assertEqual(target.read_bytes(), b'')
 
     def test_ipc_loss_with_full_stderr_pipe(self):
@@ -399,7 +550,7 @@ class Terminal(unittest.TestCase):
         self.playing(stderr=write_end)
         pid = self.live_player()
         (self.root / 'disconnect').touch()
-        self.assert_exited(pid, returncode=1)
+        self.assert_exited(pid, returncode=1, stderr=False)
         self.assertTrue(os.get_blocking(write_end))
 
     def test_load_rejected(self):
@@ -542,11 +693,13 @@ class Terminal(unittest.TestCase):
         self.assertEqual(self.installs(), [])
         self.send('y')
         self.expect('Password:')
+        self.assert_on_normal_screen(b'Password:')
         # The line belongs to the installer; the `q` typed after it is dropped.
         self.send('secret q\rq')
         self.expect('Installed')
         self.read_for(0.3)
         self.assertIsNone(self.cli.poll(), 'type-ahead was replayed')
+        self.assertGreater(self.output.rfind(ENTER), self.output.rfind(b'Password:'))
         self.output.clear()
         self.send('i')
         self.read_for(0.3)
@@ -1125,6 +1278,7 @@ class Terminal(unittest.TestCase):
                     capture_output=True, timeout=5,
                     env=dict(os.environ, **self.home_env, PATH=str(self.root)))
                 self.assertEqual((done.returncode, done.stderr), (0, b''))
+                self.assertNotIn(b'\x1b', done.stdout)
                 for text in ('Usage: groovy-cli', '--minimal', '--no-color',
                              'open a file or link', 'minimal mode (remembered)'):
                     self.assertIn(text, done.stdout.decode())

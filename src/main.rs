@@ -9,7 +9,10 @@ use std::{
     io::{self, Read, Write},
     path::Path,
     process::ExitCode,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -27,22 +30,56 @@ fn diagnostic(message: std::fmt::Arguments<'_>) {
     platform::write_diagnostic(message.to_string().as_bytes());
 }
 
+// The alternate screen with the cursor hidden, and the way back to the user's screen.
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l";
+const LEAVE: &[u8] = b"\x1b[?25h\x1b[?1049l";
+
+// Set once any of ENTER has been written; leaving a screen that was not entered
+// would move the user's cursor.
+static ENTERED: AtomicBool = AtomicBool::new(false);
+
+fn leave_screen() {
+    if !ENTERED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    // Never block, even after an installer got the terminal back in blocking mode.
+    let Ok(_output) = platform::nonblocking_stdout() else {
+        return;
+    };
+    // Output may still be busy with the last frame; retry, but never for long.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut rest = LEAVE;
+    while !rest.is_empty() && Instant::now() < deadline {
+        match platform::write_stdout(rest) {
+            Ok(0) => thread::sleep(Duration::from_millis(5)),
+            Ok(written) => rest = &rest[written..],
+            Err(_) => break,
+        }
+    }
+    // Still on the alternate screen: the next caller tries again.
+    ENTERED.store(!rest.is_empty(), Ordering::Relaxed);
+}
+
 struct Terminal;
 
 impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = terminal::disable_raw_mode();
-        // Output may still be busy with the last frame; retry, but never for long.
-        let deadline = Instant::now() + Duration::from_millis(100);
-        let mut rest: &[u8] = b"\r\n";
-        while !rest.is_empty() && Instant::now() < deadline {
-            match platform::write_stdout(rest) {
-                Ok(0) => thread::sleep(Duration::from_millis(5)),
-                Ok(written) => rest = &rest[written..],
-                Err(_) => break,
-            }
-        }
+        leave_screen();
     }
+}
+
+// A panic message printed on the alternate screen would vanish with it.
+fn leave_screen_on_panic() {
+    let main = thread::current().id();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if thread::current().id() == main {
+            let _ = terminal::disable_raw_mode();
+            leave_screen();
+        }
+        previous(info);
+    }));
 }
 
 const MAX_PLAYLIST_BYTES: u64 = 64 * 1024;
@@ -489,10 +526,14 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
     let mut stdout = Some(platform::nonblocking_stdout()?);
     platform::install_shutdown_handlers()?;
     terminal::enable_raw_mode()?;
+    // Declared before the guard so it drops after it: a failure to stop mpv is
+    // then reported on the user's screen.
+    let mut player: Option<mpv::Player> = None;
     let _terminal = Terminal;
+    leave_screen_on_panic();
     // Native single-line paste arrives as keys; don't enable an emulator
     // mode that needs a reset write after the output queue has filled.
-    let mut frame = Vec::new();
+    let mut frame = ENTER.to_vec();
     let mut written = 0;
     let (send_event, events) = mpsc::sync_channel(1);
     // The reader touches the terminal only when asked for the next event, so
@@ -519,13 +560,12 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
     let mut last_input: Option<String> = None;
     let mut checking_since = Instant::now();
     let mut preflight: Option<mpsc::Receiver<Result<Queue, String>>> = None;
-    let mut player: Option<mpv::Player> = None;
     let mut status = Status {
         message: "Ready",
         ..Default::default()
     };
     let mut last = String::new();
-    let mut rows_drawn = 0;
+    let mut size = (0, 0);
     // Selected queue row while the queue is open.
     let mut selected: Option<usize> = None;
     let mut requested = HashSet::new();
@@ -614,6 +654,11 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
             }
         }
         let (columns, rows) = view::terminal_size();
+        // The terminal may have rewrapped what is on screen: draw it again.
+        if size != (columns, rows) {
+            size = (columns, rows);
+            last.clear();
+        }
         let count = status.count as usize;
         if count < 2 {
             selected = None;
@@ -657,22 +702,32 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
             beat,
         };
         let lines = screen.render(columns, rows, color);
-        let text = lines.join("\r\n");
+        let mut text = lines.join("\r\n");
+        // Only the input screen shows the cursor. Writing its line last lets the
+        // terminal place it after the typed text, whatever the character widths.
+        if input.is_some()
+            && let Some(row) = lines.iter().position(|line| line.starts_with("   File: "))
+        {
+            text.push_str(&format!("\x1b[{};1H{}\x1b[?25h", row + 1, lines[row]));
+        }
         // Keep at most one frame in flight. Finish it before rendering the
         // latest state, since it can end mid-escape or mid-UTF-8 character.
         if text != last && written == frame.len() {
             frame.clear();
-            // Redraw in place: back to the first line, then clear downwards.
-            if rows_drawn > 1 {
-                write!(frame, "\x1b[{}A", rows_drawn - 1)?;
-            }
-            write!(frame, "\r\x1b[J{text}")?;
+            // Draw from the top left over a cleared screen.
+            write!(frame, "\x1b[?25l\x1b[H\x1b[J{text}")?;
             written = 0;
-            rows_drawn = lines.len();
             last.clone_from(&text);
         }
         if written < frame.len() {
             written += platform::write_stdout(&frame[written..])?;
+            if written > 0 && frame.starts_with(ENTER) {
+                ENTERED.store(true, Ordering::Relaxed);
+            }
+        }
+        #[cfg(debug_assertions)]
+        if status.loaded && std::env::var_os("GROOVY_DEBUG_PANIC").is_some() {
+            panic!("debug panic");
         }
         if status.offer.as_ref().is_some_and(|offer| offer.confirm)
             && written == frame.len()
@@ -723,21 +778,24 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
                 written += platform::write_stdout(&frame[written..])?;
                 thread::sleep(Duration::from_millis(1));
             }
+            // The installer and sudo talk on the user's screen.
+            leave_screen();
             terminal::disable_raw_mode()?;
             drop(stdout.take());
             offer.done = Some(offer.run());
+            // A hung-up terminal would never finish polling below.
+            if platform::shutdown_requested() || platform::terminal_gone() {
+                break;
+            }
             stdout = Some(platform::nonblocking_stdout()?);
             terminal::enable_raw_mode()?;
-            // Don't replay what was typed during the install. A hung-up
-            // terminal would never finish polling, so skip it when closing.
-            if !platform::shutdown_requested() && !platform::terminal_gone() {
-                drain_input(&mut held)?;
-                held.clear();
-            }
-            // Redraw below the installer's output.
-            frame.clear();
+            // Don't replay what was typed during the install.
+            drain_input(&mut held)?;
+            held.clear();
+            // Back to the app, which reports the result; the installer's output
+            // stays on the user's screen.
+            frame = ENTER.to_vec();
             written = 0;
-            rows_drawn = 0;
             last.clear();
             continue;
         }

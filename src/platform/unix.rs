@@ -123,7 +123,7 @@ pub fn install_shutdown_handlers() -> io::Result<()> {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = request_shutdown as *const () as libc::sighandler_t;
         libc::sigemptyset(&mut action.sa_mask);
-        for signal in [libc::SIGINT, libc::SIGHUP] {
+        for signal in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
             if libc::sigaction(signal, &action, std::ptr::null_mut()) == -1 {
                 return Err(io::Error::last_os_error());
             }

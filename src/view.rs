@@ -1,4 +1,4 @@
-//! Inline player view: a few lines redrawn in place, plus an optional queue.
+//! Full-screen player view: a few lines at the top left, plus an optional queue.
 use super::{Status, clock, install::Offer};
 use crossterm::terminal;
 use std::{ops::Range, time::Duration};
@@ -172,7 +172,7 @@ impl Screen<'_> {
             };
             lines.splice(0..0, logo.map(|text| vec![(MAGENTA, text)]));
         }
-        // A frame taller than the terminal could not be redrawn in place.
+        // A frame taller than the terminal would scroll it.
         lines.truncate(rows);
         lines
             .into_iter()
