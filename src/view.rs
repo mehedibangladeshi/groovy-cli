@@ -2,6 +2,8 @@
 use super::{Status, clock, install::Offer};
 use crossterm::terminal;
 use std::{ops::Range, time::Duration};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 const SPINNER: [&str; 10] = [
     "\u{280b}", "\u{2819}", "\u{2839}", "\u{2838}", "\u{283c}", "\u{2834}", "\u{2826}", "\u{2827}",
@@ -45,28 +47,36 @@ pub fn window(selected: usize, count: usize, rows: usize) -> Range<usize> {
     start..start + height
 }
 
-// Conservative terminal width: non-ASCII counts as two cells, without a crate.
-// Block elements (logo and bars) are one.
-fn char_cells(c: char) -> usize {
-    if c.is_ascii() || ('\u{2580}'..='\u{259f}').contains(&c) {
-        1
-    } else {
-        2
-    }
-}
-
+// Terminals disagree on some widths; autowrap is off, so an overlong line clips.
+// Summed per grapheme cluster, so that it agrees with where `take` cuts.
 fn cells(text: &str) -> usize {
-    text.chars().map(char_cells).sum()
+    text.graphemes(true).map(UnicodeWidthStr::width).sum()
 }
 
+// The leading clusters that fit: never splits a letter from its marks or conjunct.
 fn take(text: &str, max: usize) -> String {
     let mut used = 0;
-    text.chars()
-        .take_while(|&c| {
-            used += char_cells(c);
+    text.graphemes(true)
+        .take_while(|cluster| {
+            used += cluster.width();
             used <= max
         })
         .collect()
+}
+
+// The trailing clusters that fit.
+fn tail(text: &str, max: usize) -> &str {
+    let mut used = 0;
+    let start = text
+        .grapheme_indices(true)
+        .rev()
+        .take_while(|(_, cluster)| {
+            used += cluster.width();
+            used <= max
+        })
+        .last()
+        .map_or(text.len(), |(at, _)| at);
+    &text[start..]
 }
 
 // Cut text to at most `max` cells, ending with … when shortened.
@@ -76,7 +86,7 @@ fn truncate(text: &str, max: usize) -> String {
     } else if max < 2 {
         String::new()
     } else {
-        format!("{}…", take(text, max - 2))
+        format!("{}…", take(text, max - 1))
     }
 }
 
@@ -293,16 +303,7 @@ impl Screen<'_> {
         if let Some(text) = self.input {
             // Keep the end of a long input, where typing happens, on screen.
             let room = width.saturating_sub(12);
-            let mut tail: Vec<char> = Vec::new();
-            let mut used = 0;
-            for c in text.chars().rev() {
-                used += char_cells(c);
-                if used > room {
-                    break;
-                }
-                tail.push(c);
-            }
-            let tail: String = tail.into_iter().rev().collect();
+            let tail = tail(text, room);
             return vec![
                 Self::header(BOLD, "Open a file or link".into(), String::new(), width),
                 vec![(PLAIN, format!("   File: {tail}"))],
@@ -507,4 +508,56 @@ fn rising(time: Duration) -> [String; 2] {
         })
         .collect();
     [8.0, 0.0].map(|floor| heights.iter().map(|height| bar(height - floor)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TITLES: [&str; 4] = [
+        "কবিতা তুমি স্বপ্নচারিনী হয়ে | Kobita | James",
+        "क्षत्रिय हिन्दी",
+        "音楽のタイトル 한글 제목",
+        "🎵👨‍👩‍👧 e\u{301}🇧🇩👍🏽 mix",
+    ];
+
+    fn boundaries(text: &str) -> Vec<usize> {
+        let ends = text
+            .grapheme_indices(true)
+            .map(|(at, part)| at + part.len());
+        std::iter::once(0).chain(ends).collect()
+    }
+
+    #[test]
+    fn truncation_keeps_clusters_and_width() {
+        for title in TITLES {
+            for max in 0..60 {
+                let cut = truncate(title, max);
+                assert!(cells(&cut) <= max, "{cut} {max}");
+                let kept = cut.strip_suffix('…').unwrap_or(&cut);
+                assert!(boundaries(title).contains(&kept.len()), "{kept}");
+                assert!(
+                    cut == title || !kept.ends_with(['\u{9cd}', '\u{94d}']),
+                    "{kept}"
+                );
+            }
+        }
+        assert_eq!(truncate(TITLES[0], 76), TITLES[0]);
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        assert_eq!(cells("▁▂█▀▄━─╸"), 8);
+    }
+
+    #[test]
+    fn input_tail_starts_on_a_cluster() {
+        for title in TITLES {
+            for room in 0..60 {
+                let end = tail(title, room);
+                assert!(cells(end) <= room, "{end} {room}");
+                assert!(
+                    boundaries(title).contains(&(title.len() - end.len())),
+                    "{end}"
+                );
+            }
+        }
+    }
 }

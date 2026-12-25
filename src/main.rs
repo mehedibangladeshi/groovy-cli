@@ -30,9 +30,10 @@ fn diagnostic(message: std::fmt::Arguments<'_>) {
     platform::write_diagnostic(message.to_string().as_bytes());
 }
 
-// The alternate screen with the cursor hidden, and the way back to the user's screen.
-const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l";
-const LEAVE: &[u8] = b"\x1b[?25h\x1b[?1049l";
+// The alternate screen without autowrap, so an overlong line can't scroll it, and
+// with the cursor hidden; then the way back to the user's screen.
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[?7l\x1b[?25l";
+const LEAVE: &[u8] = b"\x1b[?25h\x1b[?7h\x1b[?1049l";
 
 // Set once any of ENTER has been written; leaving a screen that was not entered
 // would move the user's cursor.
@@ -753,6 +754,12 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
                 if let Some(input) = &mut input {
                     input.push_str(&text);
                 }
+                continue;
+            }
+            // The size may be back to what it was by now, after the terminal
+            // already rewrapped or scrolled the screen.
+            Event::Resize(..) => {
+                last.clear();
                 continue;
             }
             _ => continue,

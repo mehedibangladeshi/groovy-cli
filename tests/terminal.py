@@ -22,9 +22,9 @@ LINK = 'https://media.example.test/watch?v=Fixture_001'
 LINK_TIMEOUT_ENV = 'GROOVY_DEBUG_LINK_TIMEOUT_MS'
 LOGO = ['▄▀▀ █▀▄ ▄▀▄ ▄▀▄ █ █ ▀▄▀', '▀▄█ █▀▄ ▀▄▀ ▀▄▀ ▀▄▀  █ ']
 STUTTER = ['▆▃▇▅▄', '▂▆▃▇▁', '▁▃▁▂▁']
-# Alternate screen with the cursor hidden, and the way back.
-ENTER = b'\x1b[?1049h\x1b[?25l'
-LEAVE = b'\x1b[?25h\x1b[?1049l'
+# Alternate screen without autowrap and with the cursor hidden, and the way back.
+ENTER = b'\x1b[?1049h\x1b[?7l\x1b[?25l'
+LEAVE = b'\x1b[?25h\x1b[?7h\x1b[?1049l'
 SHOW, HIDE = b'\x1b[?25h', b'\x1b[?25l'
 
 
@@ -408,7 +408,8 @@ class Terminal(unittest.TestCase):
             self.output.clear()
             self.resize(*size)
             self.read_for(0.4)
-            self.assertEqual(self.output.count(b'\x1b[H\x1b[J'), 1, self.output)
+            # Seen by polling and as an event, so possibly drawn twice.
+            self.assertIn(self.output.count(b'\x1b[H\x1b[J'), (1, 2), self.output)
             self.assert_silent()
         self.quit()
 
@@ -1154,6 +1155,41 @@ class Terminal(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(old, 0)
         self.quit()
+
+    def test_bangla_title_is_shown_in_full(self):
+        self.fake()
+        title = 'কবিতা তুমি স্বপ্নচারিনী হয়ে | Kobita | James'
+        (self.root / f'{title}.mp3').touch()
+        (self.root / 'hold-load').touch()
+        self.resize(80)
+        self.launch()
+        self.send(f'l{title}.mp3\r')
+        self.shows('Loading', f'{title}.mp3')
+        self.quit()
+
+    def test_tiny_terminal_while_playing_never_scrolls(self):
+        self.playing()
+        self.output.clear()
+        self.resize(20, 5)
+        frame = self.last_frame(0.5)
+        self.assertLessEqual(len(frame), 5, frame)
+        for line in frame:
+            self.assertLessEqual(len(line), 19, line)
+        self.quit()
+
+    def test_size_change_and_back_redraws(self):
+        # Only a controlling terminal gets SIGWINCH.
+        self.launch(controlling_terminal=True, args=['--minimal'])
+        self.assert_silent()
+        self.output.clear()
+        self.resize(20, 5)
+        self.resize(200)
+        self.read_for(0.5)
+        self.assertIn(b'\x1b[H\x1b[J', self.output)
+        self.assert_silent()
+        # The session ends with its leader, so the terminal's modes can't be read back.
+        self.send('q')
+        self.assertEqual(self.wait_exit(), 0)
 
     def test_narrow_terminal_truncates_long_name(self):
         self.fake()
