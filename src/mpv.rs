@@ -26,14 +26,6 @@ load-positioning=no
 // Debug builds only: shortens link waits so the terminal tests stay fast.
 const DEBUG_LINK_TIMEOUT_ENV: &str = "GROOVY_DEBUG_LINK_TIMEOUT_MS";
 
-// Returns (initial load, each later item) waits for a link.
-fn link_timeouts(debug_override: Option<Duration>) -> (Duration, Duration) {
-    match debug_override {
-        Some(wait) => (wait, wait),
-        None => (LINK_LIST_TIMEOUT, LINK_TIMEOUT),
-    }
-}
-
 fn debug_link_timeout() -> Option<Duration> {
     if !cfg!(debug_assertions) {
         return None;
@@ -61,17 +53,8 @@ fn start_file_deadline(
 }
 
 pub enum Source {
-    File(File),
+    Files(Vec<File>),
     Link(String),
-}
-
-impl From<crate::Source> for Source {
-    fn from(source: crate::Source) -> Self {
-        match source {
-            crate::Source::File(file) => Self::File(file),
-            crate::Source::Link(url) => Self::Link(url),
-        }
-    }
 }
 
 pub struct Player {
@@ -89,25 +72,12 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn open(sources: Vec<Source>) -> io::Result<Self> {
+    pub fn open(source: Source) -> io::Result<Self> {
         let endpoint = Endpoint::new()?;
-        let mut files = Vec::new();
-        let mut url = None;
-        for source in sources {
-            match source {
-                Source::File(file) if url.is_none() => files.push(file),
-                Source::Link(link) if url.is_none() && files.is_empty() => url = Some(link),
-                _ => return Err(io::ErrorKind::InvalidInput.into()),
-            }
-        }
-        Self::with_command(url, files, endpoint)
-    }
-
-    fn with_command(url: Option<String>, files: Vec<File>, endpoint: Endpoint) -> io::Result<Self> {
         let mut command = platform::player_command()?;
-        let link = url.is_some();
+        let link = matches!(&source, Source::Link(_));
         let (initial_timeout, load_timeout) = if link {
-            link_timeouts(debug_link_timeout())
+            debug_link_timeout().map_or((LINK_LIST_TIMEOUT, LINK_TIMEOUT), |wait| (wait, wait))
         } else {
             (FILE_TIMEOUT, FILE_TIMEOUT)
         };
@@ -162,9 +132,9 @@ impl Player {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let (play, held) = match url {
-            Some(url) => (vec![url], Vec::new()),
-            None => platform::pass_files(&mut command, files)?,
+        let (play, held) = match source {
+            Source::Link(url) => (vec![url], Vec::new()),
+            Source::Files(files) => platform::pass_files(&mut command, files)?,
         };
         let process = Process::spawn(command)?;
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -230,11 +200,7 @@ impl Player {
         self.send(command, 0)
     }
 
-    pub fn get(&mut self, property: String, request_id: u64) -> io::Result<()> {
-        self.send(json!(["get_property", property]), request_id)
-    }
-
-    fn send(&mut self, command: Value, request_id: u64) -> io::Result<()> {
+    pub(crate) fn send(&mut self, command: Value, request_id: u64) -> io::Result<()> {
         let mut bytes = Vec::new();
         encode(&mut bytes, command, request_id)?;
         self.socket.get_mut().write_all(&bytes)
@@ -305,16 +271,6 @@ fn encode(bytes: &mut Vec<u8>, command: Value, request_id: u64) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn link_initial_load_waits_longer_than_later_items() {
-        assert_eq!(
-            link_timeouts(None),
-            (Duration::from_secs(120), Duration::from_secs(30))
-        );
-        let fast = Duration::from_millis(3000);
-        assert_eq!(link_timeouts(Some(fast)), (fast, fast));
-    }
 
     #[test]
     fn start_file_keeps_initial_deadline_until_first_load() {

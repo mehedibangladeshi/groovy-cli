@@ -142,6 +142,7 @@ fn hints(mut all: Vec<(u8, &str)>, columns: usize) -> Line {
     vec![(DIM, format!("   {}", text.join("  ")))]
 }
 
+#[derive(Default)]
 pub struct Recent {
     pub entries: Vec<Entry>,
     pub selected: usize,
@@ -150,14 +151,6 @@ pub struct Recent {
 }
 
 impl Recent {
-    pub fn new(entries: Vec<Entry>) -> Self {
-        Self {
-            entries,
-            selected: 0,
-            confirm: false,
-        }
-    }
-
     // Keeps the selected entry selected if it is still there.
     pub fn reload(&mut self, entries: Vec<Entry>) {
         let source = self.entries.get(self.selected).map(|e| &e.source);
@@ -169,6 +162,8 @@ impl Recent {
 
 pub struct Screen<'a> {
     pub status: &'a Status,
+    // A player process exists (possibly idle after Finished).
+    pub active: bool,
     pub input: Option<&'a str>,
     pub checking: Option<Duration>,
     pub error: Option<&'a str>,
@@ -463,7 +458,7 @@ impl Screen<'_> {
                 },
             ));
         }
-        if status.active {
+        if self.active {
             keys.push((2, "s stop"));
         }
         keys.push((6, "l open"));

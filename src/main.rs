@@ -24,6 +24,8 @@ mod mpv;
 mod platform;
 mod view;
 
+use mpv::Source;
+
 // request_id base for queue title lookups; LOAD_ID and commands stay below it.
 const TITLE_ID: u64 = 1000;
 
@@ -87,14 +89,8 @@ fn leave_screen_on_panic() {
 
 const MAX_PLAYLIST_BYTES: u64 = 64 * 1024;
 const MAX_PLAYLIST_ENTRIES: usize = 64;
-pub enum Source {
-    File(File),
-    Link(String),
-}
-
-type Queue = Vec<(Source, String)>;
-// A checked queue, and how to remember it once it plays.
-type Checked = (Queue, Option<Origin>);
+// A checked queue, its display labels, and how to remember it once it plays.
+type Checked = (Source, Vec<String>, Option<Origin>);
 
 struct Origin {
     // The link as typed, or the local file's absolute path.
@@ -177,8 +173,11 @@ fn is_m3u(path: &Path) -> bool {
 fn local_input(path: &Path) -> Result<Checked, String> {
     if !is_m3u(path) {
         let file = media_file(path).ok_or("Check the local file path")?;
-        let queue = vec![(Source::File(file), file_name(path))];
-        return Ok((queue, origin(path, None)));
+        return Ok((
+            Source::Files(vec![file]),
+            vec![file_name(path)],
+            origin(path, None),
+        ));
     }
 
     let playlist =
@@ -196,6 +195,7 @@ fn local_input(path: &Path) -> Result<Checked, String> {
     let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
     let base = path.parent().unwrap_or_else(|| Path::new(""));
     let mut entries = Vec::new();
+    let mut labels = Vec::new();
     let mut name = None;
     for (index, line) in contents.lines().enumerate() {
         let entry = line.trim_matches([' ', '\t']);
@@ -214,13 +214,14 @@ fn local_input(path: &Path) -> Result<Checked, String> {
             .ok_or_else(|| {
                 format!("Playlist line {}: use a readable local audio file with a supported header (e.g. MP3, FLAC or WAV)", index + 1)
             })?;
-        entries.push((Source::File(file), file_name(Path::new(entry))));
+        entries.push(file);
+        labels.push(file_name(Path::new(entry)));
     }
     if entries.is_empty() {
         return Err("Playlist is empty; add local file paths".into());
     }
     let name = name.unwrap_or_else(|| file_name(path));
-    Ok((entries, origin(path, Some(name))))
+    Ok((Source::Files(entries), labels, origin(path, Some(name))))
 }
 
 fn link_url(text: &str) -> Option<&str> {
@@ -261,12 +262,15 @@ fn input_queue(text: &str) -> Result<Checked, String> {
         return local_input(path);
     }
     if let Some(url) = link_url(text) {
-        let queue = vec![(Source::Link(url.to_owned()), url.to_owned())];
         let origin = Origin {
             source: url.to_owned(),
             playlist: None,
         };
-        return Ok((queue, Some(origin)));
+        return Ok((
+            Source::Link(url.to_owned()),
+            vec![url.to_owned()],
+            Some(origin),
+        ));
     }
     if text.contains("://") {
         Err("Unsupported link; use an http(s) URL or a local path".into())
@@ -296,8 +300,6 @@ struct Status {
     seekable: bool,
     link: bool,
     cache: bool,
-    // A player process exists (possibly idle after Finished).
-    active: bool,
     // Start of the current loading or buffering wait.
     since: Option<Instant>,
     message: &'static str,
@@ -320,11 +322,12 @@ struct Status {
 impl Status {
     fn update(&mut self, event: Value) {
         let data = &event["data"];
+        let text = data.as_str().filter(|s| !s.trim().is_empty());
         if let Some(index) = event["request_id"]
             .as_u64()
             .and_then(|id| id.checked_sub(TITLE_ID))
         {
-            if let Some(title) = data.as_str().filter(|s| !s.trim().is_empty()) {
+            if let Some(title) = text {
                 self.queue.insert(index as usize, title.to_owned());
             }
             return;
@@ -365,23 +368,13 @@ impl Status {
                 };
             }
             Some("property-change") => match event["name"].as_str() {
-                Some("metadata/by-key/title") => {
-                    self.title = data
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_owned);
-                }
+                Some("metadata/by-key/title") => self.title = text.map(str::to_owned),
                 Some("metadata/by-key/ytdl_playlist_title") => {
-                    if let Some(title) = data.as_str().filter(|s| !s.trim().is_empty()) {
+                    if let Some(title) = text {
                         self.playlist = Some(title.to_owned());
                     }
                 }
-                Some("media-title") => {
-                    self.media = data
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_owned);
-                }
+                Some("media-title") => self.media = text.map(str::to_owned),
                 Some("playlist-pos") => self.position = data.as_u64(),
                 Some("playlist-count") => self.count = data.as_u64().unwrap_or_default(),
                 Some("time-pos") => self.elapsed = data.as_f64().unwrap_or_default(),
@@ -544,8 +537,11 @@ fn main() -> ExitCode {
 
 type Check = mpsc::Receiver<Result<Checked, String>>;
 
-fn begin_check(text: String) -> Result<Check, String> {
-    check_input(move || input_queue(&text)).map_err(|_| "Cannot start file check; retry".into())
+fn start_check(text: String, preflight: &mut Option<(Check, Instant)>, error: &mut Option<String>) {
+    match check_input(move || input_queue(&text)) {
+        Ok(result) => *preflight = Some((result, Instant::now())),
+        Err(_) => *error = Some("Cannot start file check; retry".into()),
+    }
 }
 
 fn lost_mpv(error: io::Error) -> io::Error {
@@ -567,7 +563,6 @@ fn check_input(
 // Windows delivers Alt codes and pasted characters missing from the keyboard
 // layout only as a release. An ordinary release follows its press, though its
 // character can differ (Shift let go first), so any outstanding press claims it.
-#[cfg(any(windows, test))]
 fn accept_key(kind: KeyEventKind, code: KeyCode, held: &mut Vec<char>) -> bool {
     let KeyCode::Char(c) = code else {
         return kind != KeyEventKind::Release;
@@ -592,19 +587,16 @@ fn accept_key(kind: KeyEventKind, code: KeyCode, held: &mut Vec<char>) -> bool {
 // pasted or buffered keys can't run an installer.
 const CONFIRM_DELAY: Duration = Duration::from_millis(300);
 
-#[cfg(not(windows))]
-fn pressed(key: KeyEvent, _held: &mut [char]) -> bool {
-    key.kind != KeyEventKind::Release
-}
-
-#[cfg(windows)]
 fn pressed(key: KeyEvent, held: &mut Vec<char>) -> bool {
-    accept_key(key.kind, key.code, held)
+    if cfg!(windows) {
+        accept_key(key.kind, key.code, held)
+    } else {
+        key.kind != KeyEventKind::Release
+    }
 }
 
 // Discards the input already waiting; true if any of it was typed. Only call
 // while the key reader is parked.
-#[cfg_attr(not(windows), allow(clippy::ptr_arg))] // Windows grows it.
 fn drain_input(held: &mut Vec<char>) -> io::Result<bool> {
     let mut typed = false;
     while event::poll(Duration::ZERO)? {
@@ -654,8 +646,7 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
     let mut confirm_shown: Option<Instant> = None;
     let mut input_error: Option<String> = None;
     let mut last_input: Option<String> = None;
-    let mut checking_since = Instant::now();
-    let mut preflight: Option<Check> = None;
+    let mut preflight: Option<(Check, Instant)> = None;
     // The Recent screen while it is open.
     let mut recent: Option<view::Recent> = None;
     let mut status = Status {
@@ -699,12 +690,11 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
                     };
                     mpv::Player::stop(&mut player)?;
                     status.loaded = false;
-                    status.active = false;
                     status.message = message;
                 }
             }
         }
-        if let Some(result) = &preflight {
+        if let Some((result, _)) = &preflight {
             let checked = match result.try_recv() {
                 Ok(checked) => Some(checked),
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -715,12 +705,8 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
             if let Some(checked) = checked {
                 preflight = None;
                 match checked {
-                    Ok((entries, origin)) => {
-                        let link = entries
-                            .iter()
-                            .any(|(source, _)| matches!(source, Source::Link(_)));
-                        let (sources, labels): (Vec<Source>, Vec<String>) =
-                            entries.into_iter().unzip();
+                    Ok((source, labels, origin)) => {
+                        let link = matches!(&source, Source::Link(_));
                         mpv::Player::stop(&mut player)?;
                         selected = None;
                         requested_count = 0;
@@ -735,12 +721,8 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
                             let mpv = platform::find_tool("mpv").is_none();
                             status.offer = Some(install::Offer::new(mpv, true));
                         } else {
-                            let sources = sources.into_iter().map(Into::into).collect();
-                            match mpv::Player::open(sources) {
-                                Ok(p) => {
-                                    player = Some(p);
-                                    status.active = true;
-                                }
+                            match mpv::Player::open(source) {
+                                Ok(p) => player = Some(p),
                                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                                     status.offer = Some(install::Offer::new(true, false));
                                 }
@@ -780,7 +762,11 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
             for index in window {
                 if requested.insert(index) {
                     let property = format!("playlist/{index}/title");
-                    p.get(property, TITLE_ID + index as u64).map_err(lost_mpv)?;
+                    p.send(
+                        serde_json::json!(["get_property", property]),
+                        TITLE_ID + index as u64,
+                    )
+                    .map_err(lost_mpv)?;
                 }
             }
         }
@@ -794,7 +780,8 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
         let screen = view::Screen {
             status: &status,
             input: input.as_deref(),
-            checking: preflight.as_ref().map(|_| checking_since.elapsed()),
+            checking: preflight.as_ref().map(|(_, since)| since.elapsed()),
+            active: player.is_some(),
             error: input_error.as_deref(),
             replay: (status.ended() || status.offer.is_some()) && last_input.is_some(),
             last_input: last_input.as_deref(),
@@ -955,13 +942,7 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
                     recent = None;
                     input_error = None;
                     last_input = Some(text.clone());
-                    match begin_check(text) {
-                        Ok(result) => {
-                            preflight = Some(result);
-                            checking_since = Instant::now();
-                        }
-                        Err(error) => input_error = Some(error),
-                    }
+                    start_check(text, &mut preflight, &mut input_error);
                 }
                 _ => (),
             }
@@ -977,7 +958,10 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
             (None, KeyCode::Char('r' | 'R')) => {
                 help = false;
                 selected = None;
-                recent = Some(view::Recent::new(history::load()));
+                recent = Some(view::Recent {
+                    entries: history::load(),
+                    ..Default::default()
+                });
             }
             (None, KeyCode::Esc) if help => help = false,
             // Help hides the screen, so no other key may act on it.
@@ -1023,13 +1007,7 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
                     continue;
                 };
                 input_error = None;
-                match begin_check(text) {
-                    Ok(result) => {
-                        preflight = Some(result);
-                        checking_since = Instant::now();
-                    }
-                    Err(error) => input_error = Some(error),
-                }
+                start_check(text, &mut preflight, &mut input_error);
             }
             (None, KeyCode::Tab) if status.count > 1 => {
                 selected = match selected {
@@ -1073,13 +1051,7 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
             (Some(_), KeyCode::Enter) => {
                 let text = input.take().unwrap();
                 last_input = Some(text.clone());
-                match begin_check(text) {
-                    Ok(result) => {
-                        preflight = Some(result);
-                        checking_since = Instant::now();
-                    }
-                    Err(error) => input_error = Some(error),
-                }
+                start_check(text, &mut preflight, &mut input_error);
             }
             _ => (),
         }
@@ -1111,7 +1083,7 @@ mod tests {
         std::fs::write(dir.path().join("a.wav"), b"RIFF\0\0\0\0WAVE").unwrap();
         let list = dir.path().join("list.m3u");
         std::fs::write(&list, "\u{feff}a.wav\r\n").unwrap();
-        assert_eq!(local_input(&list).unwrap().0.len(), 1);
+        assert!(matches!(local_input(&list).unwrap().0, Source::Files(files) if files.len() == 1));
     }
 
     #[test]
@@ -1125,7 +1097,7 @@ mod tests {
             // Stand in for a stalled filesystem call, with a failure deadline.
             stalled.recv_timeout(bound).unwrap();
             finish.send(()).unwrap();
-            Ok(Default::default())
+            Ok((Source::Files(Vec::new()), Vec::new(), None))
         })
         .unwrap();
         active.recv_timeout(bound).unwrap();

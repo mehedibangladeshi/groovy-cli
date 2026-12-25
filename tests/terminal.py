@@ -322,11 +322,7 @@ class Terminal(unittest.TestCase):
         self.assert_exited(pid)
 
     def test_sigint(self):
-        (self.root / 'linger-on-eof').touch()
-        self.playing()
-        pid = self.live_player()
-        self.cli.send_signal(signal.SIGINT)
-        self.assert_exited(pid)
+        self.signalled(signal.SIGINT)
 
     def signalled(self, number):
         (self.root / 'linger-on-eof').touch()
