@@ -114,7 +114,7 @@ groovy-play --no-color
 
 `groovy-play -h` (or `--help`) prints the usage, options and keys.
 
-The Groovy Player logo sits above the player, with small animations: bars rise at startup (any key skips them), a wave while checking or loading, bouncing bars while playing (decorative; they do not follow the audio) and a short skip on errors. The logo is hidden when the terminal is too narrow or short for it. Minimal mode turns all of this off and keeps a plain spinner. **M** remembers it by creating or deleting the empty file `groovy-play/minimal` in `$XDG_CONFIG_HOME` (absolute paths only), else `~/.config`, or in `%APPDATA%` on Windows. `--minimal` or `GROOVY_PLAY_MINIMAL=1` turns it on for one run without saving the override.
+The Groovy Player logo sits above the player, with small animations: one of five startup animations is chosen at random (any key skips it), a wave while checking or loading, bouncing bars while playing (decorative; they do not follow the audio) and a short skip on errors. The logo is hidden when the terminal is too narrow or short for it. Minimal mode turns all of this off and keeps a plain spinner. **M** remembers it by creating or deleting the empty file `groovy-play/minimal` in `$XDG_CONFIG_HOME` (absolute paths only), else `~/.config`, or in `%APPDATA%` on Windows. `--minimal` or `GROOVY_PLAY_MINIMAL=1` turns it on for one run without saving the override.
 
 On startup, Groovy Player moves the old `groovy-cli` settings and history into `groovy-play` where possible, without following links or replacing existing settings.
 
