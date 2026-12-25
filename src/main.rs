@@ -671,6 +671,7 @@ fn run(color: bool, minimal_override: bool) -> io::Result<()> {
     let started = Instant::now();
     // The startup animation; any key ends it.
     let mut intro = true;
+    let animation = view::intro::pick();
     let mut beat = Duration::ZERO;
     while !platform::shutdown_requested() && !platform::terminal_gone() {
         let mut delay = Duration::from_millis(50);
@@ -779,7 +780,8 @@ fn run(color: bool, minimal_override: bool) -> io::Result<()> {
         if status.failed() {
             status.failed_at.get_or_insert_with(Instant::now);
         }
-        intro &= !minimal && started.elapsed() < view::INTRO;
+        intro &= !minimal
+            && animation.is_some_and(|which| started.elapsed() < view::intro::duration(which));
         if !status.paused {
             beat = started.elapsed();
         }
@@ -796,7 +798,9 @@ fn run(color: bool, minimal_override: bool) -> io::Result<()> {
             recent: recent.as_ref(),
             minimal,
             unsaved,
-            intro: intro.then(|| started.elapsed()),
+            intro: animation
+                .filter(|_| intro)
+                .map(|which| (which, started.elapsed())),
             beat,
         };
         let lines = screen.render(columns, rows, color);
@@ -829,6 +833,10 @@ fn run(color: bool, minimal_override: bool) -> io::Result<()> {
         // send the rest soon, not after the next input poll.
         if written < frame.len() {
             delay = delay.min(Duration::from_millis(5));
+        }
+        // About 30 frames a second, only while the startup animation runs.
+        if intro {
+            delay = delay.min(Duration::from_millis(33));
         }
         #[cfg(debug_assertions)]
         if status.loaded && std::env::var_os("GROOVY_PLAY_DEBUG_PANIC").is_some() {

@@ -20,7 +20,15 @@ SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 MP3_HEADER = b'ID3\x04' + bytes(8)
 LINK = 'https://media.example.test/watch?v=Fixture_001'
 LINK_TIMEOUT_ENV = 'GROOVY_PLAY_DEBUG_LINK_TIMEOUT_MS'
-LOGO = ['▄▀▀ █▀▄ ▄▀▄ ▄▀▄ █ █ ▀▄▀', '▀▄█ █▀▄ ▀▄▀ ▀▄▀ ▀▄▀  █ ']
+GROOVY = ['▄▀▀ █▀▄ ▄▀▄ ▄▀▄ █ █ ▀▄▀', '▀▄█ █▀▄ ▀▄▀ ▀▄▀ ▀▄▀  █ ']
+PLAYER = ['█▀▄ █   ▄▀▄ ▀▄▀ █▀▀ █▀▄', '█▀  █▄▄ █▀█  █  ██▄ █▀▄']
+# One line from 60 columns, stacked below that, plain text when tiny.
+LOGO = [f'{a}   {b}' for a, b in zip(GROOVY, PLAYER)]
+STACKED = GROOVY + PLAYER
+PLAIN = 'GROOVY PLAYER'
+INTRO_ENV = 'GROOVY_PLAY_DEBUG_INTRO'
+# Text only that startup animation shows: spectrum, tuner, playhead, stereo, scope.
+INTROS = {1: '▅', 2: ' FM ', 3: '╸', 4: '░', 5: '▀▀▀▀'}
 STUTTER = ['▆▃▇▅▄', '▂▆▃▇▁', '▁▃▁▂▁']
 # Alternate screen without autowrap and with the cursor hidden, and the way back.
 ENTER = b'\x1b[?1049h\x1b[?7l\x1b[?25l'
@@ -70,7 +78,9 @@ class Terminal(unittest.TestCase):
         self.config = self.root / 'config'
         self.marker = self.config / 'groovy-play' / 'minimal'
         self.home_env = {'HOME': str(self.root / 'home'),
-                         'XDG_CONFIG_HOME': str(self.config), 'GROOVY_PLAY_MINIMAL': ''}
+                         'XDG_CONFIG_HOME': str(self.config), 'GROOVY_PLAY_MINIMAL': '',
+                         # No startup animation, except in its own tests.
+                         INTRO_ENV: '0'}
 
     def resize(self, columns, rows=40):
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
@@ -152,8 +162,7 @@ class Terminal(unittest.TestCase):
             parts = self.pending.split(FRAME)
             for i, part in enumerate(parts):
                 lines = self.content(part).split('\r\n')
-                if lines[:2] == LOGO:
-                    lines = lines[2:]
+                lines = self.below_logo(lines)
                 if (len(lines) > 2 and state in lines[0] and right in lines[0]
                         and title in lines[1]):
                     self.pending = FRAME.join(parts[i:])
@@ -163,6 +172,12 @@ class Terminal(unittest.TestCase):
                     [self.master], [], [], remaining)[0]:
                 self.fail(f'no frame {state!r} {title!r} {right!r} in {self.pending[-600:]!r}')
             self.pending += self.read_output()
+
+    def below_logo(self, lines):
+        for logo in (LOGO, STACKED, [PLAIN]):
+            if lines[:len(logo)] == logo:
+                return lines[len(logo):]
+        return lines
 
     def send(self, keys):
         os.write(self.master, keys.encode())
@@ -1602,8 +1617,7 @@ class Terminal(unittest.TestCase):
         self.assertEqual(bytes(self.output), b'')
 
     def header(self, frame):
-        lines = frame.split('\r\n')
-        return lines[2] if lines[:2] == LOGO else lines[0]
+        return self.below_logo(frame.split('\r\n'))[0]
 
     def headers(self, state, seconds=0.6):
         self.output.clear()
@@ -1635,14 +1649,21 @@ class Terminal(unittest.TestCase):
         self.quit()
 
     def test_logo_needs_room(self):
-        for columns, rows, shown in [(24, 40, True), (23, 40, False),
-                                     (80, 5, True), (80, 4, False)]:
+        for columns, rows, logo in [(60, 40, LOGO), (59, 40, STACKED), (24, 40, STACKED),
+                                    (23, 40, [PLAIN]), (14, 40, [PLAIN]), (80, 5, LOGO),
+                                    (80, 4, [PLAIN]), (40, 7, STACKED), (40, 6, [PLAIN]),
+                                    (13, 40, []), (80, 3, [])]:
             with self.subTest(columns=columns, rows=rows):
                 self.forget()
                 self.resize(columns, rows)
-                self.launch()
+                self.launch(ready='Ready')
+                self.read_for(1.6)
                 frame = self.last_frame()
-                self.assertEqual(frame[:2] == LOGO, shown, frame)
+                if logo:
+                    self.assertEqual(frame[:len(logo)], logo, frame)
+                    self.assertIn('Ready', frame[len(logo)])
+                else:
+                    self.assertIn('Ready', frame[0])
                 self.assertLessEqual(max(len(f.split('\r\n')) for f in self.frames()), rows)
                 self.quit()
 
@@ -1674,29 +1695,102 @@ class Terminal(unittest.TestCase):
         self.assertLessEqual(max(len(f.split('\r\n')) for f in self.frames()), 7)
         self.quit()
 
-    def test_startup_animates_then_settles_into_the_logo(self):
-        self.launch(ready='▂▂▂▂▂')
-        self.expect('q quit', timeout=2)
-        self.assertGreaterEqual(len(set(self.frames())), 5)
-        self.assertEqual(self.last_frame()[:2], LOGO)
-        self.assert_silent()
+    def intro(self, number, **kwargs):
+        self.extra_env[INTRO_ENV] = str(number)
+        self.launch(ready=INTROS[number], **kwargs)
+
+    def assert_fits(self, columns, rows):
+        for frame in self.frames():
+            lines = frame.split('\r\n')
+            self.assertLessEqual(len(lines), rows, frame)
+            for line in lines:
+                self.assertLess(len(re.sub('\x1b\\[[0-9;]*m', '', line)), columns, frame)
+
+    def test_every_startup_animation_settles_into_the_logo(self):
+        for number in INTROS:
+            for columns, rows, logo in [(80, 24, LOGO), (40, 12, STACKED)]:
+                with self.subTest(number=number, columns=columns):
+                    self.forget()
+                    self.resize(columns, rows)
+                    self.intro(number)
+                    self.expect('q quit', timeout=3)
+                    self.assertGreaterEqual(len(set(self.frames())), 10)
+                    self.assertEqual(self.last_frame()[:len(logo)], logo)
+                    self.assert_fits(columns, rows)
+                    self.assertNotIn(b'\x1b[2J', self.output)
+                    self.assert_silent()
+                    self.quit()
+
+    def test_every_launch_animates_by_default(self):
+        del self.home_env[INTRO_ENV]
+        self.launch()
+        self.assertGreaterEqual(len(set(self.frames())), 10)
         self.quit()
 
     def test_a_key_ends_startup_and_still_acts(self):
-        for key, text in [('l', 'File: '), ('h', 'close help')]:
-            with self.subTest(key=key):
-                self.forget()
-                self.launch(ready='▂▂▂▂▂')
-                self.send(key)
-                self.expect(text, timeout=0.4)
-                self.assertEqual(self.last_frame(0.1)[:2], LOGO)
-                if key == 'l':
-                    self.send('\x1b')
-                    self.expect('Ready')  # Esc and q together would read as Alt-q.
-                self.quit()
+        for number in INTROS:
+            for key, text in [('l', 'File: '), ('h', 'close help')]:
+                with self.subTest(number=number, key=key):
+                    self.forget()
+                    self.intro(number)
+                    self.send(key)
+                    self.expect(text, timeout=0.4)
+                    self.assertEqual(self.last_frame(0.1)[:2], LOGO)
+                    if key == 'l':
+                        self.send('\x1b')
+                        self.expect('Ready')  # Esc and q together would read as Alt-q.
+                    self.quit()
         self.forget()
-        self.launch(ready='▂▂▂▂▂')
+        self.intro(1)
         self.quit()
+
+    def test_keys_typed_during_startup_are_kept(self):
+        self.intro(2)
+        self.send('labc')
+        self.expect('File: abc', timeout=0.4)
+        self.send('\x1b')
+        self.expect('Ready')
+        self.quit()
+
+    def test_no_startup_animation_when_minimal_or_tiny(self):
+        for columns, rows, args in [(80, 24, ['--minimal']), (23, 24, []), (80, 4, []),
+                                    (40, 6, [])]:
+            with self.subTest(columns=columns, rows=rows, args=args):
+                self.forget()
+                self.resize(columns, rows)
+                self.extra_env[INTRO_ENV] = '1'
+                self.launch(args=args, ready='Ready')
+                self.read_for(0.5)
+                self.assertEqual(len(set(self.frames())), 1, self.frames())
+                self.quit()
+
+    def test_resize_during_startup_is_safe(self):
+        for number in INTROS:
+            with self.subTest(number=number):
+                self.forget()
+                self.resize(80, 24)
+                self.intro(number)
+                for columns, rows in [(40, 12), (24, 7), (10, 2), (200, 40), (60, 5)]:
+                    self.resize(columns, rows)
+                    self.read_for(0.1)
+                self.read_for(1.2)
+                self.assertEqual(self.last_frame()[:2], LOGO)
+                self.assert_silent()
+                self.quit()
+
+    def test_startup_animation_honors_color_choice(self):
+        for number in INTROS:
+            with self.subTest(number=number):
+                self.forget()
+                self.intro(number)
+                self.expect('q quit', timeout=3)
+                self.assertNotRegex(bytes(self.output), rb'\x1b\[[0-9;]*m')
+                self.quit()
+                self.forget()
+                self.intro(number, args=['--color'])
+                self.expect('quit', timeout=3)
+                self.assertRegex(bytes(self.output), rb'\x1b\[3[1-6]m')
+                self.quit()
 
     def test_loading_wave_keeps_seconds(self):
         (self.root / 'hold-load').touch()

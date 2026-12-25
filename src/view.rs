@@ -5,16 +5,16 @@ use std::{ops::Range, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+pub mod intro;
+
 const SPINNER: [&str; 10] = [
     "\u{280b}", "\u{2819}", "\u{2839}", "\u{2838}", "\u{283c}", "\u{2834}", "\u{2826}", "\u{2827}",
     "\u{2807}", "\u{280f}",
 ];
 // Animations step every 100 ms; bars and wave go while something moves.
-const LOGO: [&str; 2] = ["▄▀▀ █▀▄ ▄▀▄ ▄▀▄ █ █ ▀▄▀", "▀▄█ █▀▄ ▀▄▀ ▀▄▀ ▀▄▀  █ "];
 const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const WAVE: [char; 11] = ['▂', '▄', '▆', '▄', '▂', '▁', ' ', ' ', ' ', ' ', ' '];
 const STUTTER: [&str; 4] = ["▆▃▇▅▄", "▆▃▇▅▄", "▂▆▃▇▁", "▁▃▁▂▁"];
-pub const INTRO: Duration = Duration::from_millis(700);
 const WIDTH: usize = 80;
 const READY: &str = "Ready · Groovy Player";
 const TAGLINE: &str = "   Your CLI, Your audio.";
@@ -176,8 +176,8 @@ pub struct Screen<'a> {
     pub help: bool,
     pub minimal: bool,
     pub unsaved: bool,
-    // Time since launch while the startup animation runs.
-    pub intro: Option<Duration>,
+    // The startup animation and the time since launch, while it runs.
+    pub intro: Option<(usize, Duration)>,
     // Phase of the playing bars; it stands still while paused.
     pub beat: Duration,
 }
@@ -196,16 +196,26 @@ impl Screen<'_> {
         if let Some(selected) = self.selected.filter(|_| !help && self.recent.is_none()) {
             lines.extend(self.queue(selected, width, rows));
         }
-        // The logo stays on top, but gives way rather than cut the screen short.
-        if !self.minimal && columns >= cells(LOGO[0]) && lines.len() + LOGO.len() <= rows {
-            let logo = match self.intro {
-                Some(time) => {
-                    lines.clear();
-                    rising(time)
+        // The logo stays on top, but gives way rather than cut the screen short:
+        // first to plain text, then altogether.
+        let room = rows.saturating_sub(lines.len());
+        let mut logo = intro::wordmark(columns);
+        if logo.len() > room {
+            logo = vec![intro::NAME.into()];
+        }
+        let mut animating = false;
+        if !self.minimal && logo.len() <= room && columns >= cells(&logo[0]) {
+            let block = logo.len() > 1;
+            match self.intro {
+                Some((which, time)) if block => {
+                    lines = intro::frame(which, &logo, time, width);
+                    animating = true;
                 }
-                None => LOGO.map(String::from),
-            };
-            lines.splice(0..0, logo.map(|text| vec![(MAGENTA, text)]));
+                _ => {
+                    let style = if block { MAGENTA } else { BOLD };
+                    lines.splice(0..0, logo.into_iter().map(|text| vec![(style, text)]));
+                }
+            }
         }
         if !help
             && self.recent.is_none()
@@ -214,7 +224,7 @@ impl Screen<'_> {
             && self.status.offer.is_none()
             && !self.status.loaded
             && self.status.message == "Ready"
-            && self.intro.is_none()
+            && !animating
             && rows > lines.len()
             && width >= TAGLINE.len()
         {
@@ -585,18 +595,6 @@ fn levels(beat: Duration) -> String {
         .map(|(speed, phase): (f64, f64)| bar(4.5 + 3.5 * (t * speed + phase).sin()))
         .iter()
         .collect()
-}
-
-// Two rows of bars rising under the logo's width, before they settle into it.
-fn rising(time: Duration) -> [String; 2] {
-    let t = step(time) as f64 / 10.0;
-    let heights: Vec<f64> = (0..LOGO[0].chars().count())
-        .map(|i| {
-            let swing = 7.0 * (t * 14.0 - i as f64 * 0.6).sin() * (t * 4.0).min(1.0);
-            (8.0 + swing) * ((t + 0.1) * 3.0).min(1.0)
-        })
-        .collect();
-    [8.0, 0.0].map(|floor| heights.iter().map(|height| bar(height - floor)).collect())
 }
 
 #[cfg(test)]

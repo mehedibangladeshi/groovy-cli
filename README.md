@@ -4,6 +4,13 @@ Your CLI, Your audio.
 
 A CLI-first audio player for local files and online streams.
 
+```
+▄▀▀ █▀▄ ▄▀▄ ▄▀▄ █ █ ▀▄▀   █▀▄ █   ▄▀▄ ▀▄▀ █▀▀ █▀▄
+▀▄█ █▀▄ ▀▄▀ ▀▄▀ ▀▄▀  █    █▀  █▄▄ █▀█  █  ██▄ █▀▄
+```
+
+Each launch plays one of five short animations at random (Spectrum, Tuner, Playhead, Stereo, Scope); any key skips it and still does its job.
+
 ## Install
 **macOS**
 ```sh
