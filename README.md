@@ -47,6 +47,7 @@ You need `mpv` and `yt-dlp`. The installer offers to install them when it can; o
 | N / P | Next / previous track |
 | Tab | Show the queue (Up / Down, Enter to play) |
 | S | Stop |
+| R | Recent: the last 10 things played |
 | M | Minimal mode |
 | H | Help |
 | Q / Ctrl-C | Quit |

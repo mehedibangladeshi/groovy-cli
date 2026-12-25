@@ -96,9 +96,12 @@ Run `groovy-cli` in a terminal (stdout must be a TTY). Press **L**, paste a link
 | Tab | Open/close the queue (when it has more than one item) |
 | Up/down, Enter | With the queue open: select a track and play it |
 | L | Enter a new link, file, or playlist |
-| H | Show/hide help (Esc also closes it); while it is open only H, Esc, M, Q and Ctrl-C act |
+| R | Recent history (see below) |
+| H | Show/hide help (Esc also closes it); while it is open only H, Esc, R, M, Q and Ctrl-C act |
 | M | Toggle minimal mode (remembered) |
 | Q / Ctrl-C | Stop playback and exit |
+
+**R** lists the last 10 files, links and playlists that started playing, newest first; a playlist is one entry. Up/down selects, **Enter** plays it from the beginning, **D** removes it, **X** then **Y** clears the list, and **Esc** or **R** closes it. Music keeps playing while the list is open. It is kept in the file `groovy-cli/history` in the config folder described below, readable only by you on macOS and Linux; it holds the links and file paths you opened.
 
 The player takes the whole screen (the terminal's alternate screen) and draws from the top left; quitting brings back your previous screen and scrollback untouched. The cursor is hidden except while you type a file or link. An install you confirm runs on the normal screen, then the player returns and reports the result; the installer's full output is there after you quit. Narrow terminals shorten titles and drop the less important key hints.
 
@@ -148,6 +151,6 @@ rm ~/.local/bin/groovy-cli
 Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\groovy-cli"
 ```
 
-If you turned on minimal mode, also delete the `groovy-cli` config folder: `~/.config/groovy-cli` (or under `$XDG_CONFIG_HOME`), or `%APPDATA%\groovy-cli` on Windows.
+To remove your settings and recent history, also delete the `groovy-cli` config folder: `~/.config/groovy-cli` (or under `$XDG_CONFIG_HOME`), or `%APPDATA%\groovy-cli` on Windows.
 
 If you added that directory to your user `PATH`, remove it again. If you used Cargo, run `cargo uninstall groovy-cli`. Remove `mpv`, `yt-dlp` and `deno` with your package manager only if nothing else needs them.

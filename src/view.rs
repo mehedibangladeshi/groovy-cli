@@ -1,5 +1,5 @@
 //! Full-screen player view: a few lines at the top left, plus an optional queue.
-use super::{Status, clock, install::Offer};
+use super::{Status, clock, history::Entry, install::Offer};
 use crossterm::terminal;
 use std::{ops::Range, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
@@ -142,6 +142,31 @@ fn hints(mut all: Vec<(u8, &str)>, columns: usize) -> Line {
     vec![(DIM, format!("   {}", text.join("  ")))]
 }
 
+pub struct Recent {
+    pub entries: Vec<Entry>,
+    pub selected: usize,
+    // Waiting for `y` to clear everything.
+    pub confirm: bool,
+}
+
+impl Recent {
+    pub fn new(entries: Vec<Entry>) -> Self {
+        Self {
+            entries,
+            selected: 0,
+            confirm: false,
+        }
+    }
+
+    // Keeps the selected entry selected if it is still there.
+    pub fn reload(&mut self, entries: Vec<Entry>) {
+        let source = self.entries.get(self.selected).map(|e| &e.source);
+        let found = entries.iter().position(|e| Some(&e.source) == source);
+        self.selected = found.unwrap_or(0);
+        self.entries = entries;
+    }
+}
+
 pub struct Screen<'a> {
     pub status: &'a Status,
     pub input: Option<&'a str>,
@@ -150,6 +175,7 @@ pub struct Screen<'a> {
     pub replay: bool,
     pub last_input: Option<&'a str>,
     pub selected: Option<usize>,
+    pub recent: Option<&'a Recent>,
     pub help: bool,
     pub minimal: bool,
     pub unsaved: bool,
@@ -165,10 +191,12 @@ impl Screen<'_> {
         let help = self.help && self.input.is_none();
         let mut lines = if help {
             self.help(width)
+        } else if let Some(recent) = self.recent {
+            Self::recent(recent, width, rows)
         } else {
             self.player(width, columns)
         };
-        if let Some(selected) = self.selected.filter(|_| !help) {
+        if let Some(selected) = self.selected.filter(|_| !help && self.recent.is_none()) {
             lines.extend(self.queue(selected, width, rows));
         }
         // The logo stays on top, but gives way rather than cut the screen short.
@@ -236,6 +264,7 @@ impl Screen<'_> {
             ("s", "stop"),
             ("n / p", "next / previous track"),
             ("tab", "queue (↑ ↓ select, enter play)"),
+            ("r", "recent history"),
             ("m", "minimal mode (remembered)"),
             ("h", "close help"),
             ("q", "quit"),
@@ -438,9 +467,58 @@ impl Screen<'_> {
             keys.push((2, "s stop"));
         }
         keys.push((6, "l open"));
+        if idle && status.message == "Ready" {
+            keys.push((6, "r recent"));
+        }
         keys.push((7, "h help"));
         keys.push((0, "q quit"));
         lines.push(hints(keys, width));
+        lines
+    }
+
+    fn recent(recent: &Recent, width: usize, rows: usize) -> Vec<Line> {
+        let count = recent.entries.len();
+        let mut lines = vec![Self::header(BOLD, "Recent".into(), String::new(), width)];
+        if count == 0 {
+            lines.push(vec![(PLAIN, "   Nothing played yet".into())]);
+            lines.push(hints(vec![(0, "esc close")], width));
+            return lines;
+        }
+        // The header and hint take two rows; the selection stays in view.
+        let height = rows.saturating_sub(2).clamp(1, count);
+        let start = recent
+            .selected
+            .saturating_sub(height / 2)
+            .min(count - height);
+        let digits = count.to_string().len();
+        for (index, entry) in recent.entries.iter().enumerate().skip(start).take(height) {
+            let selected = index == recent.selected;
+            let cursor = if selected { "›" } else { " " };
+            let head = format!("   {cursor} {:>digits$}  ", index + 1);
+            let room = width.saturating_sub(cells(&head) + entry.kind.len() + 2);
+            let name = truncate(&entry.name, room);
+            let gap = " ".repeat(room.saturating_sub(cells(&name)) + 2);
+            let style = if selected { BOLD } else { PLAIN };
+            lines.push(vec![
+                (style, head),
+                (style, name),
+                (DIM, format!("{gap}{}", entry.kind)),
+            ]);
+        }
+        lines.push(if recent.confirm {
+            vec![(YELLOW, "   Clear all? y yes  other keys cancel".into())]
+        } else {
+            hints(
+                vec![
+                    (2, "↑↓ select"),
+                    (1, "enter play"),
+                    (3, "d remove"),
+                    (4, "x clear"),
+                    (0, "esc close"),
+                ],
+                width,
+            )
+        });
         lines
     }
 

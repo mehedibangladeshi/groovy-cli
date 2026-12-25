@@ -79,6 +79,10 @@ def play(index, reason='stop'):
     change('duration', 91.2)
     change('time-pos', 1.2)
     change('time-pos', 2.1)
+    if Path('playlist-title').exists():
+        change('metadata/by-key/ytdl_playlist_title', Path('playlist-title').read_text())
+    if Path('untitled').exists():
+        return
     if len(queue) == 1:
         change('metadata/by-key/title', 'Demo\x1b[2J')
     elif not source.startswith('fd://'):

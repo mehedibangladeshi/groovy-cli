@@ -1316,7 +1316,7 @@ class Terminal(unittest.TestCase):
                 self.assertEqual((done.returncode, done.stderr), (0, b''))
                 self.assertNotIn(b'\x1b', done.stdout)
                 for text in ('Usage: groovy-cli', '--minimal', '--no-color',
-                             'open a file or link', 'minimal mode (remembered)'):
+                             'open a file or link', 'minimal mode (remembered)', 'recent history'):
                     self.assertIn(text, done.stdout.decode())
         self.assertFalse(self.config.exists())
 
@@ -1546,6 +1546,248 @@ class Terminal(unittest.TestCase):
         for bars in STUTTER:
             self.assertNotIn(bars, text)
         self.quit()
+
+    def history(self):
+        path = self.config / 'groovy-cli' / 'history'
+        return json.loads(path.read_text()) if path.is_file() else []
+
+    def remembered(self):
+        return [(e['kind'], e['name'], e['source']) for e in self.history()]
+
+    def wait_history(self, expected, timeout=4):
+        deadline = time.monotonic() + timeout
+        while self.remembered() != expected and time.monotonic() < deadline:
+            self.read_for(0.05)
+        self.assertEqual(self.remembered(), expected)
+
+    def seed(self, *entries):
+        path = self.config / 'groovy-cli' / 'history'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps([dict(zip(('kind', 'name', 'source'), e)) for e in entries]))
+        return path
+
+    def local(self, name):
+        return os.path.join(os.path.realpath(self.root), name)
+
+    def test_recent_records_started_playback_newest_first(self):
+        self.fake()
+        (self.root / 'untitled').touch()
+        for name in ('a.mp3', 'b.mp3'):
+            (self.root / name).write_bytes(MP3_HEADER)
+        self.launch()
+        a = ('file', self.local('a.mp3'), self.local('a.mp3'))
+        b = ('file', self.local('b.mp3'), self.local('b.mp3'))
+        link = ('link', LINK, LINK)
+        self.send('la.mp3\r')
+        self.wait_history([a])
+        path = self.config / 'groovy-cli' / 'history'
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.send(f'l{LINK}\r')
+        self.wait_history([link, a])
+        self.send('lb.mp3\r')
+        self.wait_history([b, link, a])
+        self.send('l./a.mp3\r')  # Reopening moves it to the top.
+        self.wait_history([a, b, link])
+        self.assertEqual(os.listdir(path.parent), ['history'])
+        self.quit()
+
+    def test_recent_ignores_failed_and_unstarted_loads(self):
+        self.fake()
+        (self.root / 'a.mp3').touch()
+        self.launch()
+        self.send('ltypo.mp3\r')
+        self.expect('Check the local file path')
+        (self.root / 'reject').touch()
+        self.send('la.mp3\r')
+        self.expect('Cannot load file')
+        (self.root / 'reject').unlink()
+        (self.root / 'hold-load').touch()
+        self.send(f'l{LINK}\r')
+        self.shows('Loading', LINK)
+        self.send('s')
+        self.expect('Stopped')
+        self.quit()
+        self.assertFalse(self.config.exists())
+
+    def test_recent_keeps_ten_and_track_titles_without_controls(self):
+        self.fake()
+        older = [('link', f'n{i}', f'{LINK}&n={i}') for i in range(10)]
+        self.seed(*older)
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.wait_history([('link', 'Demo[2J', LINK), *older[:9]])
+        self.quit()
+
+    def test_recent_names_playlists(self):
+        self.fake()
+        (self.root / 'a.mp3').write_bytes(MP3_HEADER)
+        (self.root / 'b.mp3').write_bytes(MP3_HEADER)
+        (self.root / 'named.m3u').write_text('#EXTM3U\n#PLAYLIST: Road\x1b trip \na.mp3\nb.mp3\n')
+        (self.root / 'plain.m3u').write_text('a.mp3\n')
+        self.launch()
+        named = ('playlist', 'Road trip', self.local('named.m3u'))
+        plain = ('playlist', 'plain.m3u', self.local('plain.m3u'))
+        self.send('lnamed.m3u\r')
+        self.wait_history([named])
+        self.send('lplain.m3u\r')
+        self.wait_history([plain, named])
+        (self.root / 'list-12').touch()
+        self.send(f'l{LINK}\r')
+        first = ('playlist', 'Link item 3', LINK)  # No playlist title: the first track.
+        self.wait_history([first, plain, named])
+        self.shows('Playing', 'Link item 3', '3 of 12')
+        self.send('n')
+        self.shows('Playing', 'Link item 4', '4 of 12')
+        self.read_for(0.3)
+        self.assertEqual(self.remembered(), [first, plain, named])
+        (self.root / 'playlist-title').write_text('My mix')
+        self.send(f'l{LINK}&x=1\r')
+        self.wait_history([('playlist', 'My mix', f'{LINK}&x=1'), first, plain, named])
+        (self.root / 'list-12').unlink()  # Even a one-item list keeps its own name.
+        self.send(f'l{LINK}&x=2\r')
+        self.wait_history([('playlist', 'My mix', f'{LINK}&x=2'),
+                           ('playlist', 'My mix', f'{LINK}&x=1'), first, plain, named])
+        self.quit()
+
+    def test_recent_screen_lists_and_replays_while_music_plays(self):
+        self.playing()
+        pid = (self.root / 'pid').read_text()
+        gone = ('file', 'Gone song', self.local('gone.mp3'))
+        link = ('link', 'A link\x1b[31m', LINK)
+        self.seed(gone, link)
+        self.send('r')
+        self.expect('Recent')
+        self.expect('› 1  Gone song')
+        self.expect('2  A link[31m')
+        self.expect('↑↓ select  enter play  d remove  x clear  esc close')
+        row = next(l for l in self.last_frame() if 'Gone song' in l)
+        self.assertTrue(row.endswith(' file'), row)
+        self.assertEqual(len(row), 80, row)
+        for close in ('r', '\x1b'):
+            self.send(close)
+            self.shows('Playing', 'Demo')
+            self.send('r')
+            self.expect('Gone song')
+        self.send('\r')  # A missing file: the usual error; playback and entry stay.
+        self.expect('Check the local file path')
+        self.assertEqual((self.root / 'pid').read_text(), pid)
+        self.assertEqual(self.remembered(), [gone, link])
+        self.send('r\x1b[B\r')
+        self.wait_history([('link', 'Demo[2J', LINK), gone])
+        self.assertNotEqual((self.root / 'pid').read_text(), pid)
+        self.assertIn(['loadfile', LINK, 'replace'], self.commands())
+        self.quit()
+
+    def test_recent_remove_and_clear(self):
+        entries = [('link', name, f'{LINK}&n={name}') for name in ('one', 'two', 'three')]
+        self.seed(*entries)
+        self.launch()
+        self.send('r')
+        self.expect('three')
+        self.send('\x1b[Bd')
+        self.expect('› 2  three')
+        self.wait_history([entries[0], entries[2]])
+        for cancel in ('n', '\r', 'q', 'x'):
+            self.send('x')
+            self.expect('Clear all?')
+            self.send(cancel)
+            self.expect('x clear')
+        self.send('y')  # Nothing pending.
+        self.read_for(0.3)
+        self.assertEqual(self.remembered(), [entries[0], entries[2]])
+        self.send('xy')
+        self.expect('Nothing played yet')
+        self.wait_history([])
+        self.send('d\r')
+        self.send('r')
+        self.expect('Ready')
+        self.quit()
+        self.assertFalse((self.root / 'pid').exists())
+
+    def test_recent_hints_help_and_empty_list(self):
+        self.launch()
+        self.assertIn('r recent', self.last_frame()[-1])
+        self.send('h')
+        self.expect('recent history')
+        self.send('r')  # From help too.
+        self.expect('Nothing played yet')
+        self.send('\x1b')
+        self.expect('Ready')
+        self.send('lr')
+        self.expect('File: r')
+        self.send('\x1b')
+        self.expect('Ready')
+        self.quit()
+        self.assertFalse(self.config.exists())
+
+    def test_recent_fits_a_small_terminal(self):
+        self.seed(*[('playlist', f'{i} ' + 'long name ' * 12, f'{LINK}&n={i}') for i in range(10)])
+        for columns, rows, args in [(40, 6, []), (24, 3, ['--minimal']), (80, 40, [])]:
+            with self.subTest(columns=columns, rows=rows):
+                self.forget()
+                self.resize(columns, rows)
+                self.launch(args=args, ready='q quit' if columns > 30 else 'Ready')
+                self.send('r')
+                self.expect('Recent')
+                self.send('\x1b[B' * 12)
+                frame = self.last_frame()
+                self.assertTrue(any(l.startswith('   › 10  ') for l in frame), frame)
+                self.assertLessEqual(len(frame), rows, frame)
+                for line in frame:
+                    self.assertLessEqual(len(line), columns - 1, line)
+                self.assertEqual(frame[:2] == LOGO, rows == 40, frame)
+                self.quit()
+
+    def test_recent_survives_hostile_files(self):
+        self.fake()
+        (self.root / 'a.mp3').touch()
+        path = self.seed()
+        target = self.root / 'target'
+        target.write_text('keep')
+        good = {'kind': 'link', 'name': 'Good', 'source': LINK}
+        for case in ('garbage', 'deep', 'oversized', 'entries', 'fifo', 'symlink', 'directory'):
+            with self.subTest(case=case):
+                if case == 'garbage':
+                    path.write_bytes(b'\xff\x00{')
+                elif case == 'deep':
+                    path.write_text('[' * 100000)
+                elif case == 'oversized':
+                    path.write_text(json.dumps([good]) + ' ' * (1 << 20))
+                elif case == 'entries':
+                    bad = [1, None, {}, dict(good, kind='evil'), dict(good, source='a\nb'),
+                           dict(good, source=''), dict(good, name=5)]
+                    path.write_text(json.dumps([*bad, good]))
+                else:
+                    path.unlink()
+                    if case == 'fifo':
+                        os.mkfifo(path)
+                    elif case == 'symlink':
+                        path.symlink_to(target)
+                    else:
+                        path.mkdir()
+                self.forget()
+                self.launch()
+                self.send('r')
+                self.expect('› 1  Good' if case == 'entries' else 'Nothing played yet')
+                if case != 'entries':
+                    self.send('\x1b')
+                    self.expect('Ready')  # Esc and l together would read as Alt-l.
+                    self.send('la.mp3\r')
+                    self.shows('Playing', 'Demo')
+                    if case != 'directory':
+                        self.wait_history([('file', 'Demo[2J', self.local('a.mp3'))])
+                        self.assertFalse(path.is_symlink())
+                self.quit()
+                self.assertEqual(target.read_text(), 'keep')
+
+    def test_recent_without_a_config_directory(self):
+        self.home_env = {'HOME': '', 'XDG_CONFIG_HOME': '', 'GROOVY_MINIMAL': ''}
+        self.playing()
+        self.send('r')
+        self.expect('Nothing played yet')
+        self.quit()
+        self.assertFalse((self.root / 'groovy-cli').exists())
+        self.assertFalse((self.root / '.config').exists())
 
     def test_quit(self):
         self.launch()

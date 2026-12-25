@@ -18,6 +18,7 @@ use std::{
 };
 
 mod config;
+mod history;
 mod install;
 mod mpv;
 mod platform;
@@ -91,6 +92,22 @@ pub enum Source {
 }
 
 type Queue = Vec<(Source, String)>;
+// A checked queue, and how to remember it once it plays.
+type Checked = (Queue, Option<Origin>);
+
+struct Origin {
+    // The link as typed, or the local file's absolute path.
+    source: String,
+    // The name of an .m3u playlist.
+    playlist: Option<String>,
+}
+
+// A path that can't be stored as text is not remembered.
+fn origin(path: &Path, playlist: Option<String>) -> Option<Origin> {
+    let source = std::path::absolute(path).ok()?.into_os_string();
+    let source = source.into_string().ok()?;
+    Some(Origin { source, playlist })
+}
 
 fn local_path(text: &str) -> Option<&Path> {
     if text.is_empty() || !platform::is_local_path(text) || text.chars().any(char::is_control) {
@@ -156,10 +173,11 @@ fn is_m3u(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u"))
 }
 
-fn local_input(path: &Path) -> Result<Queue, String> {
+fn local_input(path: &Path) -> Result<Checked, String> {
     if !is_m3u(path) {
         let file = media_file(path).ok_or("Check the local file path")?;
-        return Ok(vec![(Source::File(file), file_name(path))]);
+        let queue = vec![(Source::File(file), file_name(path))];
+        return Ok((queue, origin(path, None)));
     }
 
     let playlist =
@@ -177,8 +195,13 @@ fn local_input(path: &Path) -> Result<Queue, String> {
     let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
     let base = path.parent().unwrap_or_else(|| Path::new(""));
     let mut entries = Vec::new();
+    let mut name = None;
     for (index, line) in contents.lines().enumerate() {
         let entry = line.trim_matches([' ', '\t']);
+        if let Some(title) = entry.strip_prefix("#PLAYLIST:") {
+            let title = title.trim();
+            name = name.or((!title.is_empty()).then(|| title.to_owned()));
+        }
         if entry.is_empty() || entry.starts_with('#') {
             continue;
         }
@@ -195,7 +218,8 @@ fn local_input(path: &Path) -> Result<Queue, String> {
     if entries.is_empty() {
         return Err("Playlist is empty; add local file paths".into());
     }
-    Ok(entries)
+    let name = name.unwrap_or_else(|| file_name(path));
+    Ok((entries, origin(path, Some(name))))
 }
 
 fn link_url(text: &str) -> Option<&str> {
@@ -231,12 +255,17 @@ fn link_url(text: &str) -> Option<&str> {
         .then_some(text)
 }
 
-fn input_queue(text: &str) -> Result<Queue, String> {
+fn input_queue(text: &str) -> Result<Checked, String> {
     if let Some(path) = local_path(text) {
         return local_input(path);
     }
     if let Some(url) = link_url(text) {
-        return Ok(vec![(Source::Link(url.to_owned()), url.to_owned())]);
+        let queue = vec![(Source::Link(url.to_owned()), url.to_owned())];
+        let origin = Origin {
+            source: url.to_owned(),
+            playlist: None,
+        };
+        return Ok((queue, Some(origin)));
     }
     if text.contains("://") {
         Err("Unsupported link; use an http(s) URL or a local path".into())
@@ -275,6 +304,12 @@ struct Status {
     queue: HashMap<usize, String>,
     // Title kept for the Finished and Stopped screens.
     previous: String,
+    // What to remember once it plays, and what has been written for it.
+    origin: Option<Origin>,
+    saved: Option<history::Entry>,
+    // The queue position that first played, and a web playlist's own title.
+    first: Option<u64>,
+    playlist: Option<String>,
     // A missing program and how to install it.
     offer: Option<install::Offer>,
     // When the error screen first appeared.
@@ -335,6 +370,11 @@ impl Status {
                         .filter(|s| !s.trim().is_empty())
                         .map(str::to_owned);
                 }
+                Some("metadata/by-key/ytdl_playlist_title") => {
+                    if let Some(title) = data.as_str().filter(|s| !s.trim().is_empty()) {
+                        self.playlist = Some(title.to_owned());
+                    }
+                }
                 Some("media-title") => {
                     self.media = data
                         .as_str()
@@ -379,15 +419,66 @@ impl Status {
         !self.loaded && !self.can_next() && matches!(self.message, "Finished" | "Stopped")
     }
 
-    // Tag title, then mpv's web title, then the queue entry or input label.
-    fn display_title(&self) -> &str {
-        let position = self.position.unwrap_or_default() as usize;
+    // Tag title, then mpv's web title.
+    fn track_title(&self) -> Option<&str> {
         self.title
             .as_deref()
             // Before loading, mpv reports the URL's tail as the title; skip that.
             .or(self.media.as_deref().filter(|media| {
                 self.link && !self.labels.first().is_some_and(|url| url.ends_with(media))
             }))
+    }
+
+    // Writes the history once something plays, and again if its name improves.
+    // True if the file may have changed.
+    fn remember(&mut self) -> bool {
+        if !self.loaded {
+            return false;
+        }
+        self.first = self.first.or(self.position);
+        let Some(origin) = &self.origin else {
+            return false;
+        };
+        let title = self.track_title();
+        let fallback = title.unwrap_or(&origin.source);
+        let (kind, name) = if let Some(name) = &origin.playlist {
+            ("playlist", name.as_str())
+        } else if !self.link {
+            ("file", fallback)
+        } else if let Some(name) = &self.playlist {
+            ("playlist", name.as_str())
+        } else if self.count < 2 {
+            ("link", fallback)
+        } else {
+            // An untitled playlist is named after its first track only.
+            match &self.saved {
+                Some(saved) if self.position != self.first || title.is_none() => {
+                    ("playlist", saved.name.as_str())
+                }
+                _ => ("playlist", fallback),
+            }
+        };
+        let entry = history::Entry {
+            source: origin.source.clone(),
+            kind,
+            name: name.to_owned(),
+        };
+        if self.saved.as_ref() == Some(&entry) {
+            return false;
+        }
+        if self.saved.is_some() {
+            history::update(entry.clone());
+        } else {
+            history::add(entry.clone());
+        }
+        self.saved = Some(entry);
+        true
+    }
+
+    // The track's title, else the queue entry or input label.
+    fn display_title(&self) -> &str {
+        let position = self.position.unwrap_or_default() as usize;
+        self.track_title()
             .or_else(|| self.queue.get(&position).map(String::as_str))
             .or_else(|| {
                 self.labels
@@ -416,6 +507,7 @@ Keys:
   n / p    next / previous track
   tab      queue (↑ ↓ select, enter play)
   m        minimal mode (remembered)
+  r        recent history (enter play, d remove, x clear)
   h        help on / off (esc also closes)
   q        quit
 ";
@@ -449,7 +541,9 @@ fn main() -> ExitCode {
     }
 }
 
-fn begin_check(text: String) -> Result<mpsc::Receiver<Result<Queue, String>>, String> {
+type Check = mpsc::Receiver<Result<Checked, String>>;
+
+fn begin_check(text: String) -> Result<Check, String> {
     check_input(move || input_queue(&text)).map_err(|_| "Cannot start file check; retry".into())
 }
 
@@ -458,8 +552,8 @@ fn lost_mpv(error: io::Error) -> io::Error {
 }
 
 fn check_input(
-    job: impl FnOnce() -> Result<Queue, String> + Send + 'static,
-) -> io::Result<mpsc::Receiver<Result<Queue, String>>> {
+    job: impl FnOnce() -> Result<Checked, String> + Send + 'static,
+) -> io::Result<Check> {
     let (send, result) = mpsc::sync_channel(1);
     // File/map/playlist I/O can stall on an authorized mount. The UI owns
     // only the receiver and never waits for or joins a stalled preflight.
@@ -560,7 +654,9 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
     let mut input_error: Option<String> = None;
     let mut last_input: Option<String> = None;
     let mut checking_since = Instant::now();
-    let mut preflight: Option<mpsc::Receiver<Result<Queue, String>>> = None;
+    let mut preflight: Option<Check> = None;
+    // The Recent screen while it is open.
+    let mut recent: Option<view::Recent> = None;
     let mut status = Status {
         message: "Ready",
         ..Default::default()
@@ -618,7 +714,7 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
             if let Some(checked) = checked {
                 preflight = None;
                 match checked {
-                    Ok(entries) => {
+                    Ok((entries, origin)) => {
                         let link = entries
                             .iter()
                             .any(|(source, _)| matches!(source, Source::Link(_)));
@@ -630,6 +726,7 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
                         status = Status {
                             labels,
                             link,
+                            origin,
                             ..Default::default()
                         };
                         // mpv starts without yt-dlp and then can't load the link.
@@ -653,6 +750,11 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
                     Err(error) => input_error = Some(error),
                 }
             }
+        }
+        if status.remember()
+            && let Some(recent) = &mut recent
+        {
+            recent.reload(history::load());
         }
         let (columns, rows) = view::terminal_size();
         // The terminal may have rewrapped what is on screen: draw it again.
@@ -697,6 +799,7 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
             last_input: last_input.as_deref(),
             selected,
             help,
+            recent: recent.as_ref(),
             minimal,
             unsaved,
             intro: intro.then(|| started.elapsed()),
@@ -754,6 +857,9 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
                 if let Some(input) = &mut input {
                     input.push_str(&text);
                 }
+                if let Some(recent) = &mut recent {
+                    recent.confirm = false;
+                }
                 continue;
             }
             // The size may be back to what it was by now, after the terminal
@@ -806,12 +912,64 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
             last.clear();
             continue;
         }
+        if let Some(list) = &mut recent {
+            let chord = key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            if list.confirm {
+                list.confirm = false;
+                if matches!(key.code, KeyCode::Char('y' | 'Y')) && !chord {
+                    history::clear();
+                    list.reload(Vec::new());
+                }
+                continue;
+            }
+            match key.code {
+                KeyCode::Char('q' | 'Q') => break,
+                KeyCode::Char('m' | 'M') => {
+                    minimal = !minimal;
+                    unsaved = config::remember_minimal(minimal).is_err();
+                }
+                KeyCode::Char('r' | 'R') | KeyCode::Esc => recent = None,
+                KeyCode::Up => list.selected = list.selected.saturating_sub(1),
+                KeyCode::Down => {
+                    list.selected = (list.selected + 1).min(list.entries.len().saturating_sub(1));
+                }
+                KeyCode::Char('d' | 'D') if !list.entries.is_empty() => {
+                    let entry = list.entries.remove(list.selected);
+                    history::remove(&entry.source);
+                    list.selected = list.selected.min(list.entries.len().saturating_sub(1));
+                }
+                KeyCode::Char('x' | 'X') => list.confirm = !list.entries.is_empty(),
+                // The same checks as typed input.
+                KeyCode::Enter if !list.entries.is_empty() => {
+                    let text = list.entries.swap_remove(list.selected).source;
+                    recent = None;
+                    input_error = None;
+                    last_input = Some(text.clone());
+                    match begin_check(text) {
+                        Ok(result) => {
+                            preflight = Some(result);
+                            checking_since = Instant::now();
+                        }
+                        Err(error) => input_error = Some(error),
+                    }
+                }
+                _ => (),
+            }
+            continue;
+        }
         match (&mut input, key.code) {
             (None, KeyCode::Char('q' | 'Q')) => break,
             (None, KeyCode::Char('h' | 'H')) => help = !help,
             (None, KeyCode::Char('m' | 'M')) => {
                 minimal = !minimal;
                 unsaved = config::remember_minimal(minimal).is_err();
+            }
+            (None, KeyCode::Char('r' | 'R')) => {
+                help = false;
+                selected = None;
+                recent = Some(view::Recent::new(history::load()));
             }
             (None, KeyCode::Esc) if help => help = false,
             // Help hides the screen, so no other key may act on it.
@@ -945,7 +1103,7 @@ mod tests {
         std::fs::write(dir.path().join("a.wav"), b"RIFF\0\0\0\0WAVE").unwrap();
         let list = dir.path().join("list.m3u");
         std::fs::write(&list, "\u{feff}a.wav\r\n").unwrap();
-        assert_eq!(local_input(&list).unwrap().len(), 1);
+        assert_eq!(local_input(&list).unwrap().0.len(), 1);
     }
 
     #[test]
@@ -959,7 +1117,7 @@ mod tests {
             // Stand in for a stalled filesystem call, with a failure deadline.
             stalled.recv_timeout(bound).unwrap();
             finish.send(()).unwrap();
-            Ok(Vec::new())
+            Ok(Default::default())
         })
         .unwrap();
         active.recv_timeout(bound).unwrap();

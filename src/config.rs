@@ -1,4 +1,4 @@
-//! The one remembered setting: a marker file for minimal mode.
+//! The config directory, and the one remembered setting: a minimal mode marker.
 use std::{fs, io, path::PathBuf};
 
 // Relative values are ignored: they would depend on the current directory.
@@ -8,13 +8,17 @@ fn absolute(name: &str) -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-fn marker() -> Option<PathBuf> {
+pub fn dir() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         absolute("APPDATA")
     } else {
         absolute("XDG_CONFIG_HOME").or_else(|| Some(absolute("HOME")?.join(".config")))
     };
-    Some(base?.join("groovy-cli").join("minimal"))
+    Some(base?.join("groovy-cli"))
+}
+
+fn marker() -> Option<PathBuf> {
+    Some(dir()?.join("minimal"))
 }
 
 pub fn minimal() -> bool {

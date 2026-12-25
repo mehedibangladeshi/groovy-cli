@@ -198,6 +198,7 @@ impl Player {
             "playlist-pos",
             "playlist-count",
             "paused-for-cache",
+            "metadata/by-key/ytdl_playlist_title",
         ]
         .iter()
         .enumerate()
