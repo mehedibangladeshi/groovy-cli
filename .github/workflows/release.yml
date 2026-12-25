@@ -10,7 +10,7 @@ on:
 
 # Project name: change it here (the repository comes from the run context).
 env:
-  NAME: groovy-cli
+  NAME: groovy-play
 
 permissions:
   contents: read

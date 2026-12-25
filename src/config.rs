@@ -1,20 +1,63 @@
-//! The config directory, and the one remembered setting: a minimal mode marker.
-use std::{fs, io, path::PathBuf};
+//! The config directory, minimal mode marker, and migration from the old name.
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+#[cfg_attr(unix, path = "config/unix.rs")]
+#[cfg_attr(windows, path = "config/windows.rs")]
+mod migration;
+
+const OLD: &str = "groovy-cli";
+const NEW: &str = "groovy-play";
+const SETTINGS: [&str; 2] = ["minimal", "history"];
 
 // Relative values are ignored: they would depend on the current directory.
 fn absolute(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
+        .map(|path| path.components().collect())
 }
 
-pub fn dir() -> Option<PathBuf> {
-    let base = if cfg!(windows) {
+fn base() -> Option<PathBuf> {
+    if cfg!(windows) {
         absolute("APPDATA")
     } else {
         absolute("XDG_CONFIG_HOME").or_else(|| Some(absolute("HOME")?.join(".config")))
-    };
-    Some(base?.join("groovy-cli"))
+    }
+}
+
+fn plain_dir_or_missing(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(info) => info.is_dir() && !is_link(&info),
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+fn is_link(info: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    return info.is_symlink();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+}
+
+pub fn dir() -> Option<PathBuf> {
+    // The user-selected base can be linked; the app directory cannot.
+    let path = base()?.join(NEW);
+    plain_dir_or_missing(&path).then_some(path)
+}
+
+pub fn migrate() {
+    // Resolve only the base so migration can pin the target, even on Windows
+    // where its child operations take paths. App directories are still no-follow.
+    if let Some(base) = base().and_then(|path| fs::canonicalize(path).ok()) {
+        let _ = migration::run(&base);
+    }
 }
 
 fn marker() -> Option<PathBuf> {
@@ -22,7 +65,11 @@ fn marker() -> Option<PathBuf> {
 }
 
 pub fn minimal() -> bool {
-    marker().is_some_and(|path| path.is_file())
+    marker().is_some_and(|path| is_regular(&path))
+}
+
+fn is_regular(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|info| info.is_file() && !is_link(&info))
 }
 
 // Creates or deletes the marker; never writes into an existing file.
@@ -32,8 +79,15 @@ pub fn remember_minimal(on: bool) -> io::Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        match fs::File::create_new(&path) {
-            Err(_) if path.is_file() => Ok(()),
+        let mut options = fs::File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Err(_) if is_regular(&path) => Ok(()),
             created => created.map(drop),
         }
     } else {
@@ -41,5 +95,32 @@ pub fn remember_minimal(on: bool) -> io::Result<()> {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_with_a_conflict_keeps_the_old_file() {
+        let base = tempfile::tempdir().unwrap();
+        let old = base.path().join(OLD);
+        let new = base.path().join(NEW);
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&new).unwrap();
+        fs::write(old.join("minimal"), "").unwrap();
+        fs::write(old.join("history"), "old").unwrap();
+        fs::write(new.join("history"), "new").unwrap();
+
+        let _ = migration::run(base.path());
+        assert_eq!(fs::read(new.join("minimal")).unwrap(), b"");
+        assert!(!old.join("minimal").exists());
+        assert_eq!(fs::read(old.join("history")).unwrap(), b"old");
+        assert_eq!(fs::read(new.join("history")).unwrap(), b"new");
+
+        fs::remove_file(old.join("history")).unwrap();
+        migration::run(base.path()).unwrap();
+        assert!(!old.exists());
     }
 }

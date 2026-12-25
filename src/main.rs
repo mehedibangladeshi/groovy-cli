@@ -484,13 +484,13 @@ impl Status {
     }
 }
 
-const USAGE: &str = "Usage: groovy-cli [--color | --no-color] [--minimal] [-h | --help]\n";
+const USAGE: &str = "Usage: groovy-play [--color | --no-color] [--minimal] [-h | --help]\n";
 
 const HELP: &str = "
 Options:
   --color       use color, even if NO_COLOR is set
   --no-color    no color
-  --minimal     minimal mode for this run (or GROOVY_MINIMAL=1)
+  --minimal     minimal mode for this run (or GROOVY_PLAY_MINIMAL=1)
   -h, --help    show this help
 
 Keys:
@@ -509,15 +509,19 @@ Keys:
 fn main() -> ExitCode {
     // NO_COLOR (https://no-color.org) sets the default; the flags override it.
     let mut color = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
-    let mut minimal = std::env::var_os("GROOVY_MINIMAL").is_some_and(|value| value == "1");
+    let mut minimal = std::env::var_os("GROOVY_PLAY_MINIMAL").is_some_and(|value| value == "1");
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
             Some("--color") => color = true,
             Some("--no-color") => color = false,
             Some("--minimal") => minimal = true,
             Some("-h" | "--help") => {
-                // A closed pipe (`groovy-cli -h | head`) is not an error.
-                let _ = write!(io::stdout(), "{USAGE}{HELP}");
+                // A closed pipe (`groovy-play -h | head`) is not an error.
+                let description = env!("CARGO_PKG_DESCRIPTION");
+                let _ = write!(
+                    io::stdout(),
+                    "Groovy Player\n{description}\n\n{USAGE}{HELP}"
+                );
                 return ExitCode::SUCCESS;
             }
             _ => {
@@ -526,7 +530,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    match run(color, minimal || config::minimal()) {
+    match run(color, minimal) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             diagnostic(format_args!("Error: {error}\n"));
@@ -609,9 +613,11 @@ fn drain_input(held: &mut Vec<char>) -> io::Result<bool> {
     Ok(typed)
 }
 
-fn run(color: bool, mut minimal: bool) -> io::Result<()> {
+fn run(color: bool, minimal_override: bool) -> io::Result<()> {
     // Declared first so it outlives the terminal guard; released for installers.
     let mut stdout = Some(platform::nonblocking_stdout()?);
+    config::migrate();
+    let mut minimal = minimal_override || config::minimal();
     platform::install_shutdown_handlers()?;
     terminal::enable_raw_mode()?;
     // Declared before the guard so it drops after it: a failure to stop mpv is
@@ -825,7 +831,7 @@ fn run(color: bool, mut minimal: bool) -> io::Result<()> {
             delay = delay.min(Duration::from_millis(5));
         }
         #[cfg(debug_assertions)]
-        if status.loaded && std::env::var_os("GROOVY_DEBUG_PANIC").is_some() {
+        if status.loaded && std::env::var_os("GROOVY_PLAY_DEBUG_PANIC").is_some() {
             panic!("debug panic");
         }
         if status.offer.as_ref().is_some_and(|offer| offer.confirm)

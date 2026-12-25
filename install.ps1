@@ -1,8 +1,7 @@
 # Installs the latest Windows release binary for the current user. No administrator rights
 # are needed for the binary. Works in Windows PowerShell 5.1 and PowerShell 7.
-# Project names: change these two values to rename.
 $Repo = 'mehedibangladeshi/groovy-cli'
-$Name = 'groovy-cli'
+$Name = 'groovy-play'
 
 # Overrides (environment variables):
 #   INSTALL_BASE_URL  directory holding the archives and SHA256SUMS
@@ -23,9 +22,11 @@ function Install-Release {
     }
 
     $binDir = $env:INSTALL_BIN_DIR
+    $legacyDir = $binDir
     if (-not $binDir) {
         if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not set; set INSTALL_BIN_DIR' }
         $binDir = Join-Path $env:LOCALAPPDATA "Programs\$Name"
+        $legacyDir = Join-Path $env:LOCALAPPDATA 'Programs\groovy-cli'
     }
 
     $arch = $env:PROCESSOR_ARCHITEW6432
@@ -73,10 +74,24 @@ function Install-Release {
             throw "Cannot write $destination (close $Name if it is running): $_"
         }
         Write-Host "Installed $destination"
+        try {
+            $dir = Get-Item -LiteralPath $legacyDir -Force -ErrorAction SilentlyContinue
+            if ($dir -and $dir.PSIsContainer -and -not ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $legacy = Join-Path $legacyDir 'groovy-cli.exe'
+                $item = Get-Item -LiteralPath $legacy -Force -ErrorAction SilentlyContinue
+                if ($item -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    Remove-Item -LiteralPath $legacy -ErrorAction Stop
+                    Write-Host "Removed old binary $legacy"
+                }
+            }
+        } catch {
+            Write-Host "Could not remove the old binary from $legacyDir; the new binary is installed."
+        }
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 
+    Write-Host 'PATH was not changed. If it still lists the old install folder, remove that entry yourself.'
     $onPath = @($env:Path -split ';' | ForEach-Object { $_.TrimEnd('\') }) -contains $binDir.TrimEnd('\')
     if (-not $onPath) {
         Write-Host ''

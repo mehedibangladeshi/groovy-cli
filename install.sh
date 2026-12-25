@@ -1,8 +1,7 @@
 #!/bin/sh
 # Installs the latest release binary into a user directory. No sudo for the binary.
-# Project names: change these two values to rename.
 REPO="mehedibangladeshi/groovy-cli"
-NAME="groovy-cli"
+NAME="groovy-play"
 
 # Overrides:
 #   INSTALL_BASE_URL  directory holding the archives and SHA256SUMS
@@ -68,6 +67,15 @@ main() {
     mv -f "$staged" "$bin_dir/$NAME"
     staged=''
     say "Installed $bin_dir/$NAME"
+
+    legacy="$bin_dir/groovy-cli"
+    if [ ! -L "${bin_dir%/}" ] && [ -f "$legacy" ] && [ ! -L "$legacy" ]; then
+        if rm -f "$legacy" 2>/dev/null; then
+            say "Removed old binary $legacy"
+        else
+            say "Could not remove old binary $legacy; the new binary is installed." >&2
+        fi
+    fi
 
     case ":${PATH:-}:" in
         *":${bin_dir%/}:"*) ;;

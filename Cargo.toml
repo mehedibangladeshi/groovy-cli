@@ -1,6 +1,7 @@
 [package]
-name = "groovy-cli"
-version = "0.1.0"
+name = "groovy-play"
+version = "0.2.0"
+description = "A CLI-first audio player for local files and online streams."
 edition = "2024"
 
 [dependencies]

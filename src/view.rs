@@ -16,6 +16,8 @@ const WAVE: [char; 11] = ['▂', '▄', '▆', '▄', '▂', '▁', ' ', ' ', ' 
 const STUTTER: [&str; 4] = ["▆▃▇▅▄", "▆▃▇▅▄", "▂▆▃▇▁", "▁▃▁▂▁"];
 pub const INTRO: Duration = Duration::from_millis(700);
 const WIDTH: usize = 80;
+const READY: &str = "Ready · Groovy Player";
+const TAGLINE: &str = "   Your CLI, Your audio.";
 const QUEUE_ROWS: usize = 7;
 
 // The 16 ANSI colors follow the user's terminal theme.
@@ -205,6 +207,19 @@ impl Screen<'_> {
             };
             lines.splice(0..0, logo.map(|text| vec![(MAGENTA, text)]));
         }
+        if !help
+            && self.recent.is_none()
+            && self.input.is_none()
+            && self.checking.is_none()
+            && self.status.offer.is_none()
+            && !self.status.loaded
+            && self.status.message == "Ready"
+            && self.intro.is_none()
+            && rows > lines.len()
+            && width >= TAGLINE.len()
+        {
+            lines.push(vec![(DIM, TAGLINE.into())]);
+        }
         // A frame taller than the terminal would scroll it.
         lines.truncate(rows);
         lines
@@ -371,6 +386,7 @@ impl Screen<'_> {
         let mut lines = Vec::new();
         if idle {
             let (style, state, detail) = match status.message {
+                "Ready" if width > cells(READY) => (BOLD, READY, "Press l to open a file or link"),
                 "Ready" => (BOLD, "Ready", "Press l to open a file or link"),
                 "Finished" => (GREEN, "■ Finished", status.previous.as_str()),
                 "Stopped" => (PLAIN, "■ Stopped", status.previous.as_str()),

@@ -19,7 +19,7 @@ SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 # Inert header bytes, never decoded; the PTY uses only fake mpv.
 MP3_HEADER = b'ID3\x04' + bytes(8)
 LINK = 'https://media.example.test/watch?v=Fixture_001'
-LINK_TIMEOUT_ENV = 'GROOVY_DEBUG_LINK_TIMEOUT_MS'
+LINK_TIMEOUT_ENV = 'GROOVY_PLAY_DEBUG_LINK_TIMEOUT_MS'
 LOGO = ['▄▀▀ █▀▄ ▄▀▄ ▄▀▄ █ █ ▀▄▀', '▀▄█ █▀▄ ▀▄▀ ▀▄▀ ▀▄▀  █ ']
 STUTTER = ['▆▃▇▅▄', '▂▆▃▇▁', '▁▃▁▂▁']
 # Alternate screen without autowrap and with the cursor hidden, and the way back.
@@ -68,9 +68,9 @@ class Terminal(unittest.TestCase):
         self.extra_env = {}
         # Never read or write the real user's config.
         self.config = self.root / 'config'
-        self.marker = self.config / 'groovy-cli' / 'minimal'
+        self.marker = self.config / 'groovy-play' / 'minimal'
         self.home_env = {'HOME': str(self.root / 'home'),
-                         'XDG_CONFIG_HOME': str(self.config), 'GROOVY_MINIMAL': ''}
+                         'XDG_CONFIG_HOME': str(self.config), 'GROOVY_PLAY_MINIMAL': ''}
 
     def resize(self, columns, rows=40):
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
@@ -338,7 +338,7 @@ class Terminal(unittest.TestCase):
         self.signalled(signal.SIGHUP)
 
     def test_panic_message_is_on_the_normal_screen(self):
-        self.extra_env['GROOVY_DEBUG_PANIC'] = '1'
+        self.extra_env['GROOVY_PLAY_DEBUG_PANIC'] = '1'
         self.load()
         self.assertEqual(self.wait_exit(), 101)
         pid = int((self.root / 'pid').read_text())
@@ -1371,7 +1371,8 @@ class Terminal(unittest.TestCase):
                     env=dict(os.environ, **self.home_env, PATH=str(self.root)))
                 self.assertEqual((done.returncode, done.stderr), (0, b''))
                 self.assertNotIn(b'\x1b', done.stdout)
-                for text in ('Usage: groovy-cli', '--minimal', '--no-color',
+                for text in ('Groovy Player', 'A CLI-first audio player for local files and online streams.',
+                             'Usage: groovy-play', 'GROOVY_PLAY_MINIMAL=1', '--minimal', '--no-color',
                              'open a file or link', 'minimal mode (remembered)', 'recent history'):
                     self.assertIn(text, done.stdout.decode())
         self.assertFalse(self.config.exists())
@@ -1432,10 +1433,140 @@ class Terminal(unittest.TestCase):
     def test_minimal_for_one_run_writes_nothing(self):
         for args, value in ((['--minimal'], ''), ([], '1')):
             with self.subTest(args=args, value=value):
-                self.extra_env['GROOVY_MINIMAL'] = value
+                self.extra_env['GROOVY_PLAY_MINIMAL'] = value
                 self.minimal_shows('on', args)
                 self.quit()
                 self.assertFalse(self.config.exists())
+
+    def test_migrates_settings_with_private_permissions(self):
+        old = self.config / 'groovy-cli'
+        old.mkdir(parents=True)
+        (old / 'minimal').touch()
+        (old / 'minimal').chmod(0o644)
+        (old / 'history').write_text('[]')
+        (old / 'history').chmod(0o644)
+        self.minimal_shows('on')
+        self.quit()
+        new = self.config / 'groovy-play'
+        self.assertEqual((new / 'minimal').read_bytes(), b'')
+        self.assertEqual((new / 'history').read_text(), '[]')
+        for name in ('minimal', 'history'):
+            self.assertEqual((new / name).stat().st_mode & 0o777, 0o600)
+        self.assertFalse(old.exists())
+
+    def test_migration_accepts_group_writable_config_directories(self):
+        old = self.config / 'groovy-cli'
+        old.mkdir(parents=True)
+        self.config.chmod(0o775)
+        old.chmod(0o775)
+        (old / 'minimal').touch()
+        self.launch()
+        self.quit()
+        self.assertTrue(self.marker.is_file())
+        self.assertFalse(old.exists())
+
+    def test_migration_rejects_world_writable_config_directories(self):
+        old = self.config / 'groovy-cli'
+        old.mkdir(parents=True)
+        (old / 'minimal').touch()
+        for directory in (self.config, old):
+            with self.subTest(directory=directory):
+                directory.chmod(0o777)
+                self.forget()
+                self.launch()
+                self.quit()
+                self.assertFalse(self.marker.exists())
+                self.assertTrue((old / 'minimal').is_file())
+                directory.chmod(0o775)
+
+    def test_migration_through_linked_config_base(self):
+        target = self.root / 'settings'
+        old = target / 'groovy-cli'
+        old.mkdir(parents=True)
+        (old / 'minimal').touch()
+        (old / 'history').write_text('[]')
+        self.config.symlink_to(target, target_is_directory=True)
+        self.launch()
+        self.quit()
+        self.assertTrue(self.config.is_symlink())
+        self.assertFalse(old.exists())
+        self.assertTrue((target / 'groovy-play' / 'minimal').is_file())
+        self.assertEqual((target / 'groovy-play' / 'history').read_text(), '[]')
+
+    def test_normal_settings_work_through_linked_config_base(self):
+        target = self.root / 'settings'
+        target.mkdir()
+        self.config.symlink_to(target, target_is_directory=True)
+        self.seed(('link', 'Saved station', LINK))
+        self.minimal_shows('off')
+        self.send('m')
+        self.expect('minimal mode: on')
+        self.send('r')
+        self.expect('Saved station')
+        self.quit()
+        self.assertTrue((target / 'groovy-play' / 'minimal').is_file())
+        self.forget()
+        self.minimal_shows('on')
+        self.quit()
+
+    def test_migration_leaves_conflicts_and_nonregular_files_alone(self):
+        old = self.config / 'groovy-cli'
+        new = self.config / 'groovy-play'
+        old.mkdir(parents=True)
+        new.mkdir()
+        (old / 'history').write_text('old')
+        (new / 'history').write_text('[]')
+        os.mkfifo(old / 'minimal')
+        (old / 'unrelated').write_text('keep')
+        self.launch()
+        self.quit()
+        self.assertEqual((new / 'history').read_text(), '[]')
+        self.assertEqual((old / 'history').read_text(), 'old')
+        self.assertFalse((new / 'minimal').exists())
+        self.assertTrue((old / 'minimal').exists())
+        self.assertEqual((old / 'unrelated').read_text(), 'keep')
+
+    def test_migration_does_not_follow_directory_links(self):
+        other = self.root / 'other'
+        other.mkdir()
+        legacy = other / 'history'
+        legacy.write_text('[]')
+        self.config.mkdir()
+        old = self.config / 'groovy-cli'
+        new = self.config / 'groovy-play'
+        old.symlink_to(other, target_is_directory=True)
+        self.launch()
+        self.quit()
+        self.assertTrue(old.is_symlink())
+        self.assertFalse(new.exists())
+        self.assertEqual(legacy.read_text(), '[]')
+        old.unlink()
+        old.mkdir()
+        (old / 'minimal').touch()
+        new.symlink_to(other, target_is_directory=True)
+        self.forget()
+        self.launch()
+        self.quit()
+        self.assertTrue((old / 'minimal').is_file())
+        self.assertFalse((other / 'minimal').exists())
+
+    def test_migration_does_not_follow_file_links(self):
+        old = self.config / 'groovy-cli'
+        new = self.config / 'groovy-play'
+        old.mkdir(parents=True)
+        new.mkdir()
+        private = self.root / 'private'
+        private.write_text('keep')
+        (old / 'history').symlink_to(private)
+        (old / 'minimal').touch()
+        (new / 'minimal').symlink_to(self.root / 'missing')
+        self.launch()
+        self.quit()
+        self.assertTrue((old / 'history').is_symlink())
+        self.assertFalse((new / 'history').exists())
+        self.assertTrue((old / 'minimal').is_file())
+        self.assertTrue((new / 'minimal').is_symlink())
+        self.assertEqual(private.read_text(), 'keep')
 
     def test_relative_xdg_config_home_is_ignored(self):
         self.extra_env['XDG_CONFIG_HOME'] = 'relative'
@@ -1443,7 +1574,7 @@ class Terminal(unittest.TestCase):
         self.send('m')
         self.expect('minimal mode: on')
         self.quit()
-        self.assertTrue((self.root / 'home/.config/groovy-cli/minimal').is_file())
+        self.assertTrue((self.root / 'home/.config/groovy-play/minimal').is_file())
         self.assertFalse((self.root / 'relative').exists())
 
     def test_minimal_write_failure_is_only_a_message(self):
@@ -1513,6 +1644,19 @@ class Terminal(unittest.TestCase):
                 frame = self.last_frame()
                 self.assertEqual(frame[:2] == LOGO, shown, frame)
                 self.assertLessEqual(max(len(f.split('\r\n')) for f in self.frames()), rows)
+                self.quit()
+
+    def test_ready_tagline_only_when_it_fits(self):
+        for columns, rows, shown in [(80, 6, True), (80, 5, False), (20, 40, False)]:
+            with self.subTest(columns=columns, rows=rows):
+                self.forget()
+                self.resize(columns, rows)
+                self.launch()
+                frame = self.last_frame()
+                self.assertEqual('   Your CLI, Your audio.' in frame, shown)
+                if shown:
+                    self.assertEqual(frame[-1], '   Your CLI, Your audio.')
+                    self.assertIn('Groovy Player', frame[2])
                 self.quit()
 
     def test_queue_beats_logo_on_a_short_terminal(self):
@@ -1604,7 +1748,7 @@ class Terminal(unittest.TestCase):
         self.quit()
 
     def history(self):
-        path = self.config / 'groovy-cli' / 'history'
+        path = self.config / 'groovy-play' / 'history'
         return json.loads(path.read_text()) if path.is_file() else []
 
     def remembered(self):
@@ -1617,7 +1761,7 @@ class Terminal(unittest.TestCase):
         self.assertEqual(self.remembered(), expected)
 
     def seed(self, *entries):
-        path = self.config / 'groovy-cli' / 'history'
+        path = self.config / 'groovy-play' / 'history'
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps([dict(zip(('kind', 'name', 'source'), e)) for e in entries]))
         return path
@@ -1636,7 +1780,7 @@ class Terminal(unittest.TestCase):
         link = ('link', LINK, LINK)
         self.send('la.mp3\r')
         self.wait_history([a])
-        path = self.config / 'groovy-cli' / 'history'
+        path = self.config / 'groovy-play' / 'history'
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.send(f'l{LINK}\r')
         self.wait_history([link, a])
@@ -1762,7 +1906,7 @@ class Terminal(unittest.TestCase):
 
     def test_recent_hints_help_and_empty_list(self):
         self.launch()
-        self.assertIn('r recent', self.last_frame()[-1])
+        self.assertTrue(any('r recent' in line for line in self.last_frame()))
         self.send('h')
         self.expect('recent history')
         self.send('r')  # From help too.
@@ -1837,12 +1981,12 @@ class Terminal(unittest.TestCase):
                 self.assertEqual(target.read_text(), 'keep')
 
     def test_recent_without_a_config_directory(self):
-        self.home_env = {'HOME': '', 'XDG_CONFIG_HOME': '', 'GROOVY_MINIMAL': ''}
+        self.home_env = {'HOME': '', 'XDG_CONFIG_HOME': '', 'GROOVY_PLAY_MINIMAL': ''}
         self.playing()
         self.send('r')
         self.expect('Nothing played yet')
         self.quit()
-        self.assertFalse((self.root / 'groovy-cli').exists())
+        self.assertFalse((self.root / 'groovy-play').exists())
         self.assertFalse((self.root / '.config').exists())
 
     def test_quit(self):

@@ -1,6 +1,8 @@
-# Groovy
+# Groovy Player
 
-A terminal audio player for web links, local audio files and `.m3u` playlists.
+Your CLI, Your audio.
+
+A CLI-first audio player for local files and online streams.
 
 ## Install
 **macOS**
@@ -18,7 +20,7 @@ irm https://raw.githubusercontent.com/mehedibangladeshi/groovy-cli/HEAD/install.
 
 Windows is new and little tested. macOS Intel and Linux x64 are lightly tested.
 
-## `groovy-cli` not found?
+## `groovy-play` not found?
 Add the install folder to your `PATH`, then open a new terminal.
 
 ```sh
@@ -29,11 +31,11 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 ```
 ```powershell
 # Windows
-[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + ";$env:LOCALAPPDATA\Programs\groovy-cli", 'User')
+[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + ";$env:LOCALAPPDATA\Programs\groovy-play", 'User')
 ```
 
 ## First run
-1. Run `groovy-cli`.
+1. Run `groovy-play`.
 2. Press **L**, paste a link or file path, press **Enter**. Use the plain path: no quotes, backslash escapes or `~`.
 
 You need `mpv` and `yt-dlp`. The installer offers to install them when it can; otherwise it tells you what to do.
@@ -52,20 +54,20 @@ You need `mpv` and `yt-dlp`. The installer offers to install them when it can; o
 | H | Help |
 | Q / Ctrl-C | Quit |
 
-**Minimal mode** hides the logo and animations. **M** toggles it and it is remembered. For one run only: `groovy-cli --minimal`.
+**Minimal mode** hides the logo and animations. **M** toggles it and it is remembered. For one run only: `groovy-play --minimal`.
 
 ## Update
-Quit Groovy, then run the install command again.
+Quit Groovy Player, then run the install command again. If you installed the old version with Cargo, run `cargo uninstall groovy-cli` after installing `groovy-play`.
 
 ## Uninstall
 ```sh
-rm ~/.local/bin/groovy-cli    # macOS and Linux
+rm ~/.local/bin/groovy-play    # macOS and Linux
 ```
 ```powershell
-Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\groovy-cli"    # Windows
+Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\groovy-play"    # Windows
 ```
 
-More: [installing and using Groovy](docs/install.md).
+More: [installing and using Groovy Player](docs/install.md).
 
 ## License
 [MIT](LICENSE)
