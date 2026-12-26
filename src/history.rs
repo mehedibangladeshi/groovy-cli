@@ -20,6 +20,8 @@ pub struct Entry {
     // "file", "link" or "playlist".
     pub kind: &'static str,
     pub name: String,
+    // Seconds to resume a long item from.
+    pub position: Option<u64>,
 }
 
 fn path() -> Option<PathBuf> {
@@ -46,6 +48,7 @@ fn entry(value: &Value) -> Option<Entry> {
         source: source.to_owned(),
         kind,
         name,
+        position: value["position"].as_u64(),
     })
 }
 
@@ -80,7 +83,13 @@ fn save(entries: &[Entry]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let values: Vec<Value> = entries
         .iter()
-        .map(|e| json!({"source": e.source, "kind": e.kind, "name": e.name}))
+        .map(|e| {
+            let mut value = json!({"source": e.source, "kind": e.kind, "name": e.name});
+            if let Some(position) = e.position {
+                value["position"] = position.into();
+            }
+            value
+        })
         .collect();
     let mut file = tempfile::Builder::new()
         .prefix(".history")
@@ -104,8 +113,15 @@ pub fn add(entry: Entry) {
         return;
     }
     let mut entries = load();
+    let position = position_in(&entries, &entry.source);
     entries.retain(|e| e.source != entry.source);
-    entries.insert(0, named(entry));
+    entries.insert(
+        0,
+        Entry {
+            position,
+            ..named(entry)
+        },
+    );
     entries.truncate(MAX_ENTRIES);
     let _ = save(&entries);
 }
@@ -114,7 +130,29 @@ pub fn add(entry: Entry) {
 pub fn update(entry: Entry) {
     let mut entries = load();
     if let Some(old) = entries.iter_mut().find(|e| e.source == entry.source) {
-        *old = named(entry);
+        let position = old.position;
+        *old = Entry {
+            position,
+            ..named(entry)
+        };
+        let _ = save(&entries);
+    }
+}
+
+fn position_in(entries: &[Entry], source: &str) -> Option<u64> {
+    entries.iter().find(|e| e.source == source)?.position
+}
+
+pub fn position(source: &str) -> Option<u64> {
+    position_in(&load(), source)
+}
+
+pub fn set_position(source: &str, position: Option<u64>) {
+    let mut entries = load();
+    if let Some(entry) = entries.iter_mut().find(|e| e.source == source)
+        && entry.position != position
+    {
+        entry.position = position;
         let _ = save(&entries);
     }
 }

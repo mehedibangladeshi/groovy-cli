@@ -336,7 +336,7 @@ fn plan_settings_removal(dir: &Path) -> io::Result<Option<(tools::PathGuard, Vec
     };
     tools::directory(dir)?;
     let mut files = Vec::new();
-    for name in ["history", "minimal"] {
+    for name in ["history", "minimal", "volume"] {
         let file = dir.join(name);
         match fs::symlink_metadata(&file) {
             Ok(info) if info.is_file() && !tools::is_reparse(&info) => files.push(file),
@@ -368,9 +368,10 @@ pub fn uninstall() -> io::Result<()> {
     let settings = config::uninstall_dir()?;
     if let Some(dir) = &settings {
         println!(
-            "History and settings: {:?}, {:?}",
+            "History and settings: {:?}, {:?}, {:?}",
             dir.join("history"),
-            dir.join("minimal")
+            dir.join("minimal"),
+            dir.join("volume")
         );
     }
     let clear = confirm("Also remove history and settings?")?;

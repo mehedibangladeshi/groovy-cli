@@ -1,5 +1,5 @@
 //! Full-screen player view: a few lines at the top left, plus an optional queue.
-use super::{Status, clock, history::Entry, install::Offer};
+use super::{Status, clock, history::Entry, install::Offer, mpv::Repeat};
 use crossterm::terminal;
 use std::{ops::Range, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
@@ -176,6 +176,9 @@ pub struct Screen<'a> {
     pub help: bool,
     pub minimal: bool,
     pub unsaved: bool,
+    pub muted: bool,
+    pub repeat: Repeat,
+    pub note: Option<&'a str>,
     // The startup animation and the time since launch, while it runs.
     pub intro: Option<(usize, Duration)>,
     // Phase of the playing bars; it stands still while paused.
@@ -286,12 +289,42 @@ impl Screen<'_> {
             ("tab", "queue (↑ ↓ select, enter play)"),
             ("r", "recent history"),
             ("m", "minimal mode (remembered)"),
-            ("h", "close help"),
-            ("q", "quit"),
+            ("+ - 0", "volume / mute"),
+            ("z o b", "shuffle / repeat / start over"),
+            ("h / q", "close help / quit"),
         ] {
             lines.push(vec![(BOLD, format!("   {key:<7}")), (PLAIN, action.into())]);
         }
         lines
+    }
+
+    // What is switched on, before the queue position if both fit beside `state`;
+    // abbreviated when the full words don't.
+    fn indicators(&self, state: &str, position: String, width: usize) -> String {
+        let repeat = match self.repeat {
+            Repeat::Off => None,
+            Repeat::All => Some(("repeat all", "rep:all")),
+            Repeat::One => Some(("repeat one", "rep:one")),
+        };
+        let on: Vec<(&str, &str)> = [
+            self.status.shuffled.then_some(("shuffle", "shfl")),
+            repeat,
+            self.muted.then_some(("muted", "mute")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let long: Vec<&str> = on.iter().map(|names| names.0).collect();
+        let short: Vec<&str> = on.iter().map(|names| names.1).collect();
+        for words in [long.join("  "), short.join(" ")] {
+            let gap = if words.contains("  ") { "  " } else { " " };
+            let both = format!("{words}{gap}{position}");
+            let both = both.trim();
+            if cells(state) + both.len() + 3 <= width {
+                return both.to_owned();
+            }
+        }
+        position
     }
 
     // A missing program: the exact commands, never cut off, and how to run them.
@@ -406,7 +439,8 @@ impl Screen<'_> {
                 "Stopped" => (PLAIN, "■ Stopped", status.previous.as_str()),
                 message => (RED, "✖ Error", message),
             };
-            lines.push(Self::header(style, state.into(), position, width));
+            let right = self.indicators(state, position, width);
+            lines.push(Self::header(style, state.into(), right, width));
             // Errors are sentences to read in full, not titles to shorten.
             lines.push(match style {
                 RED => vec![(RED, format!("   {detail}"))],
@@ -433,6 +467,8 @@ impl Screen<'_> {
             } else {
                 position
             };
+            let words: String = state.iter().map(|(_, text)| text.as_str()).collect();
+            let right = self.indicators(&words, right, width);
             if status.loaded && !self.minimal {
                 let levels = if buffering {
                     "▁".repeat(5)
@@ -456,6 +492,9 @@ impl Screen<'_> {
         }
         if let Some(error) = self.error {
             lines.push(vec![(RED, format!("   {error}"))]);
+        }
+        if let Some(note) = self.note {
+            lines.push(vec![(YELLOW, format!("   {note}"))]);
         }
 
         let mut keys = Vec::new();
@@ -496,6 +535,16 @@ impl Screen<'_> {
             keys.push((6, "r recent"));
         }
         keys.push((7, "h help"));
+        if status.resumed {
+            keys.push((1, "b start over"));
+        }
+        if status.loaded {
+            if status.count > 1 {
+                keys.push((8, "z shuffle"));
+            }
+            keys.push((9, "o repeat"));
+            keys.push((10, "+-/0 volume"));
+        }
         keys.push((0, "q quit"));
         lines.push(hints(keys, width));
         lines
@@ -560,7 +609,7 @@ impl Screen<'_> {
                 .queue
                 .get(&index)
                 // A link's only label is the URL itself, not an entry name.
-                .or_else(|| status.labels.get(index).filter(|_| !status.link))
+                .or_else(|| status.label(index).filter(|_| !status.link))
                 .map(String::as_str)
                 .or_else(|| playing.then(|| status.display_title()))
                 .map(str::to_owned)

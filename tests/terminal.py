@@ -2467,6 +2467,228 @@ class Terminal(unittest.TestCase):
         self.assertFalse((self.root / 'groovy-cli').exists())
         self.assertFalse((self.root / '.config').exists())
 
+    def settings_mode(self, name):
+        return (self.config / 'groovy-cli' / name).stat().st_mode & 0o777
+
+    def playlist(self):
+        self.fake()
+        for name in ('a.mp3', 'b.mp3', 'c.mp3'):
+            (self.root / name).write_bytes(MP3_HEADER)
+        (self.root / 'mix.m3u').write_text('a.mp3\nb.mp3\nc.mp3\n')
+        self.launch()
+        self.send('lmix.m3u\r')
+        self.shows('Playing', 'a.mp3', '1 of 3')
+
+    def mpv_args(self):
+        return json.loads((self.root / 'args').read_text())
+
+    def test_volume_steps_clamps_mutes_and_is_remembered(self):
+        self.playing()
+        volume = self.config / 'groovy-cli' / 'volume'
+        self.assertIn('--volume=100', self.mpv_args())
+        self.send('+')
+        self.expect('Volume 100%')
+        self.send('--')
+        self.expect('Volume 90%')
+        self.send('=')
+        self.expect('Volume 95%')
+        self.send('0')
+        self.expect('muted')
+        self.send('0')
+        self.expect('Volume 95%')
+        self.quit()
+        sent = [cmd[1:] for cmd in self.commands() if cmd[0] == 'set_property']
+        self.assertEqual(sent, [['volume', 100], ['mute', False], ['volume', 95], ['mute', False],
+                                ['volume', 90], ['mute', False], ['volume', 95], ['mute', False],
+                                ['mute', True], ['mute', False]])
+        self.assertEqual(volume.read_text(), '95')
+        self.assertEqual(self.settings_mode('volume'), 0o600)
+        self.forget()
+        self.launch()
+        self.send('-' * 30)
+        self.expect('Volume 0%')
+        self.send('la.mp3+-0zob')  # Typed text, not commands.
+        self.expect('File: a.mp3+-0zob')
+        self.send('\x1b')
+        self.expect('Ready')
+        self.send('lempty.mp3\r')
+        self.shows('Playing', 'Demo')
+        self.assertIn('--volume=0', self.mpv_args())
+        self.quit()
+
+    def test_volume_file_is_untrusted(self):
+        self.fake()
+        (self.root / 'empty.mp3').touch()
+        path = self.config / 'groovy-cli' / 'volume'
+        path.parent.mkdir(parents=True)
+        target = self.root / 'target'
+        target.write_text('30')
+        for text in ('101', '-5', 'loud', '5' * 1000, None):
+            with self.subTest(text=text):
+                path.unlink(missing_ok=True)
+                path.symlink_to(target) if text is None else path.write_text(text)
+                self.forget()
+                self.launch()
+                self.send('lempty.mp3\r')
+                self.shows('Playing', 'Demo')
+                self.assertIn('--volume=100', self.mpv_args())
+                self.quit()
+        self.launch()
+        self.send('-')
+        self.expect('Volume 95%')
+        self.quit()
+        self.assertFalse(path.is_symlink())
+        self.assertEqual(target.read_text(), '30')
+
+    def test_shuffle_reorders_the_queue_and_repeat_cycles(self):
+        self.playlist()
+        self.send('z')
+        self.shows('shuffle', 'a.mp3', '3 of 3')
+        self.send('\t')
+        self.expect('1  c.mp3')
+        self.expect('▶   3  a.mp3')
+        self.send('\tz')
+        self.shows('Playing', 'a.mp3', '1 of 3')
+        self.send('o')
+        self.expect('repeat all')
+        self.send('o')
+        self.expect('repeat one')
+        self.send('o')
+        self.expect('Repeat off')
+        self.send('o')
+        self.expect('repeat all')
+        self.send('ln.mp3\x1b')
+        self.expect('Playing')
+        self.quit()
+        commands = self.commands()
+        self.assertEqual([c[0] for c in commands if c[0].startswith('playlist-')][-2:],
+                         ['playlist-shuffle', 'playlist-unshuffle'])
+        loops = [c[1:] for c in commands if c[0] == 'set_property']
+        self.assertEqual(loops[:4], [['loop-playlist', 'inf'], ['loop-file', 'no'],
+                                     ['loop-playlist', 'no'], ['loop-file', 'inf']])
+
+    def positions(self):
+        return [e.get('position') for e in self.history()]
+
+    def wait_positions(self, expected):
+        deadline = time.monotonic() + 4
+        while self.positions() != expected and time.monotonic() < deadline:
+            self.read_for(0.05)
+        self.assertEqual(self.positions(), expected)
+
+    def advance(self, seconds):
+        (self.root / 'advance').write_text(str(seconds))
+        self.expect(f'{seconds // 60:02}:{seconds % 60:02}')
+
+    def long_item(self, duration=1000):
+        self.fake()
+        (self.root / 'duration').write_text(str(duration))
+        (self.root / 'a.mp3').write_bytes(MP3_HEADER)
+        self.launch()
+        self.send('la.mp3\r')
+        self.shows('Playing', 'Demo')
+
+    def reopen(self):
+        self.forget()
+        self.launch()
+        self.send('la.mp3\r')
+        self.shows('Playing', 'Demo')
+
+    def test_resume_saves_resumes_and_starts_over(self):
+        self.long_item()
+        self.advance(300)
+        self.wait_positions([300])
+        self.advance(320)  # Too close to the last write to be worth another.
+        self.read_for(0.3)
+        self.assertEqual(self.positions(), [300])
+        self.quit()
+        self.assertEqual(self.positions(), [320])
+        path = self.config / 'groovy-cli' / 'history'
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.reopen()
+        self.expect('Resumed at 05:20')
+        self.assertIn(['seek', 320, 'absolute'], self.commands())
+        self.send('b')
+        self.wait_positions([None])
+        self.assertIn(['seek', 0, 'absolute'], self.commands())
+        self.advance(400)
+        self.send('s')  # Stop saves.
+        self.expect('Stopped')
+        self.assertEqual(self.positions(), [400])
+        self.send(' ')
+        self.expect('Resumed at 06:40')
+        self.advance(410)
+        self.send(f'l{LINK}\r')  # Switching saves.
+        self.wait_positions([None, 410])
+        self.quit()
+
+    def test_resume_is_cleared_near_the_end_and_when_finished(self):
+        self.long_item()
+        self.advance(500)
+        self.wait_positions([500])
+        self.advance(975)
+        self.wait_positions([None])
+        self.advance(600)
+        self.wait_positions([600])
+        (self.root / 'eof').touch()
+        self.expect('Finished')
+        self.wait_positions([None])
+        self.quit()
+
+    def test_resume_skips_short_items_and_playlists(self):
+        self.long_item(599)
+        self.advance(300)
+        self.quit()
+        self.assertEqual(self.positions(), [None])
+        (self.root / 'duration').write_text('1000')
+        (self.root / 'mix.m3u').write_text('a.mp3\n')
+        self.forget()
+        self.launch()
+        self.send('lmix.m3u\r')
+        self.shows('Playing', 'Demo')
+        self.advance(300)
+        self.quit()
+        self.assertEqual(self.positions(), [None, None])
+
+    def test_new_keys_are_in_help(self):
+        self.launch()
+        self.send('h')
+        for text in ('volume / mute', 'shuffle / repeat', 'start over'):
+            self.expect(text)
+        self.quit()
+
+    def test_help_fits_40_by_12(self):
+        self.resize(40, 12)
+        self.launch(ready='Ready')
+        self.send('h')
+        self.expect('Help')
+        frame = self.last_frame()
+        self.assertLessEqual(len(frame), 12, frame)
+        text = '\n'.join(frame)
+        for part in ('open a file', 'pause / replay', 'seek', 'stop', 'next / previous',
+                     'queue', 'recent history', 'minimal mode', 'volume / mute',
+                     'shuffle / repeat / start over', 'close help / quit'):
+            self.assertIn(part, text)
+        self.quit()
+
+    def test_indicators_and_start_over_fit_40_columns(self):
+        self.resize(40, 12)
+        self.playlist()
+        self.send('z0o')
+        self.shows('Playing', '', 'shfl rep:all mute 3 of 3')
+        self.quit()
+        (self.root / 'duration').write_text('1000')
+        self.seed(('file', 'a', self.local('a.mp3')))
+        path = self.config / 'groovy-cli' / 'history'
+        path.write_text(json.dumps([dict(self.history()[0], position=300)]))
+        self.forget()
+        self.launch(ready='Ready')
+        self.send('la.mp3\r')
+        self.expect('Resumed at 05:00')
+        self.read_for(5.5)  # The note is gone; the hint stays.
+        self.assertIn('b start over', self.last_frame()[-1])
+        self.quit()
+
     def test_quit(self):
         self.launch()
         self.assertNotEqual(termios.tcgetattr(self.slave), self.before)

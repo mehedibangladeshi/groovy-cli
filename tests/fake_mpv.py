@@ -38,6 +38,7 @@ client.settimeout(8)
 observed = set()
 paused = False
 queue = []
+ids = []  # Each entry's load number, as mpv's playlist entry id.
 position = None
 
 
@@ -77,7 +78,7 @@ def play(index, reason='stop'):
     emit(event='file-loaded')
     change('paused-for-cache', Path('buffer-hold').exists())
     change('seekable', not Path('unseekable').exists())
-    change('duration', 91.2)
+    change('duration', float(Path('duration').read_text()) if Path('duration').exists() else 91.2)
     change('time-pos', 1.2)
     change('time-pos', 2.1)
     if Path('playlist-title').exists():
@@ -112,6 +113,10 @@ def requests():
         if resume.exists():
             resume.unlink()
             play(0)
+        # Simulates playback reaching a time.
+        if Path('advance').exists():
+            change('time-pos', float(Path('advance').read_text()))
+            Path('advance').unlink()
         # The fixture simulates the decoder reaching EOF, not a CLI request.
         if position is not None and eof.exists():
             eof.unlink()
@@ -147,8 +152,22 @@ for line in requests():
         print(json.dumps(cmd), file=log)
     if cmd[0] == 'observe_property':
         observed.add(cmd[2])
+    elif cmd == ['get_property', 'playlist']:
+        emit(request_id=request['request_id'], error='success', data=[{'id': i} for i in ids])
+    elif cmd[0] in ('playlist-shuffle', 'playlist-unshuffle'):
+        current = ids[position]
+        entries = sorted(zip(ids, queue), reverse=cmd[0] == 'playlist-shuffle')
+        ids[:], queue[:] = map(list, zip(*entries))
+        position = ids.index(current)
+        change('playlist-pos', position)
+    elif cmd[0] == 'seek' and cmd[2] == 'absolute':
+        change('time-pos', cmd[1])
     elif cmd[0] == 'get_property':
         index = int(cmd[1].split('/')[1])
+        if queue[index].startswith('fd://'):
+            # Like mpv: a local entry has no title to give.
+            emit(request_id=request['request_id'], error='property unavailable')
+            continue
         title = f'Queued {index + 1}'
         if Path('long-titles').exists():
             title += ' কবিতা তুমি স্বপ্নচারিনী হয়ে' * 4
@@ -165,6 +184,7 @@ for line in requests():
             continue
         if cmd[2] == 'append':
             queue.append(cmd[1])
+            ids.append(len(queue))
             change('playlist-count', len(queue))
         else:
             assert cmd[2] == 'replace'

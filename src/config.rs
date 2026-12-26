@@ -1,6 +1,7 @@
 //! The config directory, minimal mode marker, and migration from the old name.
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -100,6 +101,34 @@ pub fn remember_minimal(on: bool) -> io::Result<()> {
             _ => Ok(()),
         }
     }
+}
+
+// 0..=100; anything else there, or nothing, is full volume.
+pub fn volume() -> u8 {
+    let read = || {
+        let path = dir()?.join("volume");
+        // Not a link, FIFO or device; open_file also never blocks on one.
+        if !is_regular(&path) {
+            return None;
+        }
+        let mut text = String::new();
+        let file = crate::platform::open_file(&path).ok()?;
+        file.take(8).read_to_string(&mut text).ok()?;
+        text.trim().parse().ok().filter(|volume| *volume <= 100)
+    };
+    read().unwrap_or(100)
+}
+
+// Renames a new private file over the old one, so a link there is not followed.
+pub fn remember_volume(volume: u8) -> io::Result<()> {
+    let dir = dir().ok_or(io::ErrorKind::NotFound)?;
+    fs::create_dir_all(&dir)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".volume")
+        .tempfile_in(&dir)?;
+    write!(file, "{volume}")?;
+    file.persist(dir.join("volume"))?;
+    Ok(())
 }
 
 #[cfg(test)]

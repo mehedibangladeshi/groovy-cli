@@ -60,6 +60,33 @@ pub enum Source {
     Link(String),
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Repeat {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl Repeat {
+    // The values of mpv's loop-playlist and loop-file.
+    pub fn loops(self) -> [(&'static str, &'static str); 2] {
+        let value = |on| if on { "inf" } else { "no" };
+        [
+            ("loop-playlist", value(self == Self::All)),
+            ("loop-file", value(self == Self::One)),
+        ]
+    }
+}
+
+// What the user has set, for mpv to start with.
+#[derive(Clone, Copy)]
+pub struct Sound {
+    pub volume: u8,
+    pub muted: bool,
+    pub repeat: Repeat,
+}
+
 pub struct Player {
     process: Process,
     _endpoint: Endpoint,
@@ -75,7 +102,7 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn open(source: Source, system_tools: bool) -> io::Result<Self> {
+    pub fn open(source: Source, system_tools: bool, sound: Sound) -> io::Result<Self> {
         let mpv = tools::resolve("mpv", system_tools).ok_or(io::ErrorKind::NotFound)?;
         let endpoint = Endpoint::new()?;
         let mut command = platform::player_command(mpv)?;
@@ -151,6 +178,13 @@ impl Player {
         #[cfg(debug_assertions)]
         if std::env::var_os("GROOVY_CLI_DEBUG_NULL_AUDIO").is_some_and(|value| value == "1") {
             command.arg("--ao=null");
+        }
+        command.arg(format!("--volume={}", sound.volume));
+        if sound.muted {
+            command.arg("--mute=yes");
+        }
+        for (option, value) in sound.repeat.loops() {
+            command.arg(format!("--{option}={value}"));
         }
         command
             .arg(format!("--input-ipc-server={}", endpoint.path().display()))

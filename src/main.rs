@@ -26,10 +26,18 @@ mod platform;
 mod tools;
 mod view;
 
-use mpv::Source;
+use mpv::{Repeat, Sound, Source};
 
 // request_id base for queue title lookups; LOAD_ID and commands stay below it.
 const TITLE_ID: u64 = 1000;
+// request_id for the queue's order, asked after a shuffle.
+const ORDER_ID: u64 = 2;
+// Shorter items are not resumed; nor is anything this close to either end.
+const RESUME_MIN_DURATION: f64 = 600.0;
+const RESUME_START: u64 = 10;
+const RESUME_END: f64 = 30.0;
+// Playback between position writes.
+const RESUME_STEP: u64 = 30;
 
 fn diagnostic(message: std::fmt::Arguments<'_>) {
     platform::write_diagnostic(message.to_string().as_bytes());
@@ -319,6 +327,15 @@ struct Status {
     offer: Option<install::Offer>,
     // When the error screen first appeared.
     failed_at: Option<Instant>,
+    // Shuffled, and then each queue position's index into `labels`.
+    shuffled: bool,
+    order: Vec<usize>,
+    // Repeating the whole queue: the end of the last item is not the end.
+    looping: bool,
+    // A saved position still to seek to, the one on disk, and whether it was used.
+    resume: Option<u64>,
+    stored: Option<u64>,
+    resumed: bool,
 }
 
 impl Status {
@@ -331,6 +348,16 @@ impl Status {
         {
             if let Some(title) = text {
                 self.queue.insert(index as usize, title.to_owned());
+            }
+            return;
+        }
+        if event["request_id"] == ORDER_ID {
+            if let Some(entries) = data.as_array() {
+                // Entry ids count the loads from 1.
+                self.order = entries
+                    .iter()
+                    .map(|e| e["id"].as_u64().unwrap_or_default().saturating_sub(1) as usize)
+                    .collect();
             }
             return;
         }
@@ -348,6 +375,12 @@ impl Status {
             Some("end-file") => {
                 if event["reason"] == "eof" {
                     self.previous = self.display_title().to_owned();
+                    // Finished: start from the beginning next time.
+                    if self.stored.take().is_some()
+                        && let Some(origin) = &self.origin
+                    {
+                        history::set_position(&origin.source, None);
+                    }
                 }
                 // A redirect replaces the queue, so its cached titles are stale.
                 if event["reason"] == "redirect" {
@@ -359,7 +392,7 @@ impl Status {
                 self.media = None;
                 self.message = match event["reason"].as_str() {
                     // Between queue items mpv starts the next one; show it as loading.
-                    Some("eof") if self.can_next() => {
+                    Some("eof") if self.can_next() || self.looping => {
                         self.since = Some(Instant::now());
                         ""
                     }
@@ -458,6 +491,7 @@ impl Status {
             source: origin.source.clone(),
             kind,
             name: name.to_owned(),
+            position: None,
         };
         if self.saved.as_ref() == Some(&entry) {
             return false;
@@ -471,14 +505,64 @@ impl Status {
         true
     }
 
+    // One long file or link; playlists are not resumed.
+    fn resumable(&self) -> Option<(&str, f64)> {
+        let origin = self.origin.as_ref()?;
+        let single = origin.playlist.is_none() && self.playlist.is_none() && self.count < 2;
+        let duration = self.duration.filter(|d| *d >= RESUME_MIN_DURATION)?;
+        single.then_some((origin.source.as_str(), duration))
+    }
+
+    // Where to seek to, once, when the loaded item can take it.
+    fn take_resume(&mut self) -> Option<u64> {
+        if !self.loaded || !self.seekable || self.duration.is_none() {
+            return None;
+        }
+        let at = self.resume.take()?;
+        let (_, duration) = self.resumable()?;
+        (at as f64 + RESUME_END < duration).then(|| {
+            self.elapsed = at as f64;
+            self.resumed = true;
+            at
+        })
+    }
+
+    // Writes the position now and then, and always when `leaving` the item.
+    fn save_position(&mut self, leaving: bool) {
+        if !self.loaded || self.resume.is_some() {
+            return;
+        }
+        let Some((source, duration)) = self.resumable() else {
+            return;
+        };
+        let ending = self.elapsed >= duration - RESUME_END;
+        let at = self.elapsed as u64;
+        let position = (at >= RESUME_START && !ending).then_some(at);
+        let write = if leaving {
+            position != self.stored
+        } else if ending {
+            self.stored.is_some()
+        } else {
+            position.is_some_and(|at| at.abs_diff(self.stored.unwrap_or(0)) >= RESUME_STEP)
+        };
+        if write {
+            history::set_position(source, position);
+            self.stored = position;
+        }
+    }
+
+    fn label(&self, position: usize) -> Option<&String> {
+        let index = self.order.get(position).copied().unwrap_or(position);
+        self.labels.get(index)
+    }
+
     // The track's title, else the queue entry or input label.
     fn display_title(&self) -> &str {
         let position = self.position.unwrap_or_default() as usize;
         self.track_title()
             .or_else(|| self.queue.get(&position).map(String::as_str))
             .or_else(|| {
-                self.labels
-                    .get(position)
+                self.label(position)
                     .or_else(|| self.labels.first())
                     .map(String::as_str)
             })
@@ -514,6 +598,9 @@ Keys:
   tab      queue (↑ ↓ select, enter play)
   m        minimal mode (remembered)
   r        recent history (enter play, d remove, x clear)
+  + - 0    volume / mute (volume is remembered; = is +)
+  z / o    shuffle / repeat: off, all, one
+  b        start over (long items resume where you left them)
   h        help on / off (esc also closes)
   q        quit
 ";
@@ -729,6 +816,13 @@ fn run(
     }
     // The Recent screen while it is open.
     let mut recent: Option<view::Recent> = None;
+    let mut sound = Sound {
+        volume: config::volume(),
+        muted: false,
+        repeat: Repeat::Off,
+    };
+    // A short-lived message and when it goes.
+    let mut note: Option<(String, Instant)> = None;
     let mut status = Status {
         message: "Ready",
         ..Default::default()
@@ -750,6 +844,10 @@ fn run(
         if let Some(p) = &mut player {
             match p.event() {
                 Ok(Some(event)) => {
+                    // The order changed: fetch the queue titles again.
+                    if event["request_id"] == ORDER_ID {
+                        requested_count = 0;
+                    }
                     status.update(event);
                     delay = Duration::ZERO;
                 }
@@ -767,6 +865,7 @@ fn run(
                         io::ErrorKind::InvalidData => "Lost mpv; retry file",
                         _ => return Err(lost_mpv(error)),
                     };
+                    status.save_position(true);
                     mpv::Player::stop(&mut player)?;
                     status.loaded = false;
                     status.message = message;
@@ -786,13 +885,22 @@ fn run(
                 match checked {
                     Ok((source, labels, origin)) => {
                         let link = matches!(&source, Source::Link(_));
+                        status.save_position(true);
                         mpv::Player::stop(&mut player)?;
                         selected = None;
                         requested_count = 0;
+                        note = None;
+                        let position = origin
+                            .as_ref()
+                            .filter(|origin| origin.playlist.is_none())
+                            .and_then(|origin| history::position(&origin.source));
                         status = Status {
                             labels,
                             link,
                             origin,
+                            looping: sound.repeat == Repeat::All,
+                            resume: position,
+                            stored: position,
                             ..Default::default()
                         };
                         // mpv starts without yt-dlp and then can't load the link.
@@ -800,7 +908,7 @@ fn run(
                             let mpv = tools::resolve("mpv", system_tools).is_none();
                             status.offer = Some(install::Offer::new(mpv, true, system_tools));
                         } else {
-                            match mpv::Player::open(source, system_tools) {
+                            match mpv::Player::open(source, system_tools, sound) {
                                 Ok(p) => player = Some(p),
                                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                                     status.offer =
@@ -818,6 +926,21 @@ fn run(
             && let Some(recent) = &mut recent
         {
             recent.reload(history::load());
+        }
+        if let Some(at) = status.take_resume()
+            && let Some(p) = &mut player
+        {
+            p.command(serde_json::json!(["seek", at, "absolute"]))
+                .map_err(lost_mpv)?;
+            let text = format!("Resumed at {} · b start over", clock(at as f64));
+            note = Some((text, Instant::now() + Duration::from_secs(5)));
+        }
+        status.save_position(false);
+        if note
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() >= *until)
+        {
+            note = None;
         }
         let (columns, rows) = view::terminal_size();
         // The terminal may have rewrapped what is on screen: draw it again.
@@ -871,6 +994,9 @@ fn run(
             recent: recent.as_ref(),
             minimal,
             unsaved,
+            muted: sound.muted,
+            repeat: sound.repeat,
+            note: note.as_ref().map(|(text, _)| text.as_str()),
             intro: animation
                 .filter(|_| intro)
                 .map(|which| (which, started.elapsed())),
@@ -1053,6 +1179,78 @@ fn run(
             (None, KeyCode::Esc) if help => help = false,
             // Help hides the screen, so no other key may act on it.
             (None, _) if help => (),
+            (None, KeyCode::Char(c @ ('+' | '=' | '-' | '0'))) => {
+                let mut saved = true;
+                if c == '0' {
+                    sound.muted = !sound.muted;
+                } else {
+                    sound.muted = false;
+                    sound.volume = if c == '-' {
+                        sound.volume.saturating_sub(5)
+                    } else {
+                        (sound.volume + 5).min(100)
+                    };
+                    saved = config::remember_volume(sound.volume).is_ok();
+                }
+                if let Some(p) = &mut player {
+                    if c != '0' {
+                        p.command(serde_json::json!(["set_property", "volume", sound.volume]))
+                            .map_err(lost_mpv)?;
+                    }
+                    p.command(serde_json::json!(["set_property", "mute", sound.muted]))
+                        .map_err(lost_mpv)?;
+                }
+                let text = if sound.muted {
+                    "Muted · 0 to unmute".into()
+                } else {
+                    let unsaved = if saved { "" } else { " (not saved)" };
+                    format!("Volume {}%{unsaved}", sound.volume)
+                };
+                note = Some((text, Instant::now() + Duration::from_secs(2)));
+            }
+            (None, KeyCode::Char('z' | 'Z')) if status.loaded && status.count > 1 => {
+                if let Some(p) = &mut player {
+                    status.shuffled = !status.shuffled;
+                    let (command, text) = if status.shuffled {
+                        ("playlist-shuffle", "Shuffle on")
+                    } else {
+                        ("playlist-unshuffle", "Shuffle off")
+                    };
+                    // Positions no longer say which track was first.
+                    status.first = Some(u64::MAX);
+                    p.command(serde_json::json!([command])).map_err(lost_mpv)?;
+                    p.send(serde_json::json!(["get_property", "playlist"]), ORDER_ID)
+                        .map_err(lost_mpv)?;
+                    note = Some((text.into(), Instant::now() + Duration::from_secs(2)));
+                }
+            }
+            (None, KeyCode::Char('o' | 'O')) => {
+                let (repeat, text) = match sound.repeat {
+                    Repeat::Off => (Repeat::All, "Repeat all"),
+                    Repeat::All => (Repeat::One, "Repeat one"),
+                    Repeat::One => (Repeat::Off, "Repeat off"),
+                };
+                sound.repeat = repeat;
+                status.looping = repeat == Repeat::All;
+                if let Some(p) = &mut player {
+                    for (name, value) in repeat.loops() {
+                        p.command(serde_json::json!(["set_property", name, value]))
+                            .map_err(lost_mpv)?;
+                    }
+                }
+                note = Some((text.into(), Instant::now() + Duration::from_secs(2)));
+            }
+            (None, KeyCode::Char('b' | 'B')) if status.loaded && status.seekable => {
+                if let Some(p) = &mut player {
+                    p.command(serde_json::json!(["seek", 0, "absolute"]))
+                        .map_err(lost_mpv)?;
+                    status.resume = None;
+                    status.resumed = false;
+                    status.elapsed = 0.0;
+                    status.save_position(true);
+                    note = None;
+                }
+            }
             (None, KeyCode::Char('l' | 'L')) if preflight.is_none() => {
                 input_error = None;
                 input = Some(String::new());
@@ -1060,7 +1258,9 @@ fn run(
             (None, KeyCode::Char('s' | 'S')) if player.is_some() || preflight.is_some() => {
                 preflight = None;
                 input_error = None;
+                status.save_position(true);
                 mpv::Player::stop(&mut player)?;
+                note = None;
                 let previous = if status.ended() || status.message.is_empty() {
                     let title = status.display_title();
                     if title.is_empty() {
@@ -1143,6 +1343,7 @@ fn run(
             _ => (),
         }
     }
+    status.save_position(true);
     mpv::Player::stop(&mut player)
 }
 
