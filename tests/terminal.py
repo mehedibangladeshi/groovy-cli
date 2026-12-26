@@ -266,6 +266,15 @@ class Terminal(unittest.TestCase):
     def commands(self):
         return [json.loads(line) for line in (self.root / 'commands').read_text().splitlines()]
 
+    def wait_commands(self, matches, count=1):
+        """Wait for the fake to log what was sent: it reads apart from the screen."""
+        def logged():
+            return sum(map(matches, self.commands()))
+        deadline = time.monotonic() + 4
+        while logged() < count and time.monotonic() < deadline:
+            self.read_for(0.05)
+        self.assertGreaterEqual(logged(), count, self.commands())
+
     def load(self, controlling_terminal=False, stderr=None, args=()):
         self.fake()
         (self.root / 'empty.mp3').touch()
@@ -2496,6 +2505,7 @@ class Terminal(unittest.TestCase):
         self.expect('muted')
         self.send('0')
         self.expect('Volume 95%')
+        self.wait_commands(lambda cmd: cmd[0] == 'set_property', 10)
         self.quit()
         sent = [cmd[1:] for cmd in self.commands() if cmd[0] == 'set_property']
         self.assertEqual(sent, [['volume', 100], ['mute', False], ['volume', 95], ['mute', False],
@@ -2559,6 +2569,7 @@ class Terminal(unittest.TestCase):
         self.expect('repeat all')
         self.send('ln.mp3\x1b')
         self.expect('Playing')
+        self.wait_commands(lambda cmd: cmd[0] == 'set_property', 8)
         self.quit()
         commands = self.commands()
         self.assertEqual([c[0] for c in commands if c[0].startswith('playlist-')][-2:],
@@ -2577,7 +2588,9 @@ class Terminal(unittest.TestCase):
         self.assertEqual(self.positions(), expected)
 
     def advance(self, seconds):
-        (self.root / 'advance').write_text(str(seconds))
+        # Renamed into place: the fake must not see the file before its content.
+        (self.root / 'advance.tmp').write_text(str(seconds))
+        (self.root / 'advance.tmp').replace(self.root / 'advance')
         self.expect(f'{seconds // 60:02}:{seconds % 60:02}')
 
     def long_item(self, duration=1000):
@@ -2607,16 +2620,18 @@ class Terminal(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.reopen()
         self.expect('Resumed at 05:20')
-        self.assertIn(['seek', 320, 'absolute'], self.commands())
+        # Before `advance`, or the answer to this seek could come after it.
+        self.wait_commands(['seek', 320, 'absolute'].__eq__)
         self.send('b')
         self.wait_positions([None])
-        self.assertIn(['seek', 0, 'absolute'], self.commands())
+        self.wait_commands(['seek', 0, 'absolute'].__eq__)
         self.advance(400)
         self.send('s')  # Stop saves.
         self.expect('Stopped')
         self.assertEqual(self.positions(), [400])
         self.send(' ')
         self.expect('Resumed at 06:40')
+        self.wait_commands(['seek', 400, 'absolute'].__eq__)
         self.advance(410)
         self.send(f'l{LINK}\r')  # Switching saves.
         self.wait_positions([None, 410])
