@@ -78,6 +78,8 @@ class Terminal(unittest.TestCase):
         self.config = self.root / 'config'
         self.marker = self.config / 'groovy-cli' / 'minimal'
         self.home_env = {'HOME': str(self.root / 'home'),
+                         'XDG_DATA_HOME': str(self.root / 'data'),
+                         'GROOVY_CLI_SYSTEM_TOOLS': '',
                          'XDG_CONFIG_HOME': str(self.config), 'GROOVY_CLI_MINIMAL': '',
                          # No startup animation, except in its own tests.
                          INTRO_ENV: '0'}
@@ -219,6 +221,7 @@ class Terminal(unittest.TestCase):
 
     def fake_manager(self):
         """Fake package manager (and sudo); returns the commands `y` should run."""
+        self.extra_env['GROOVY_CLI_SYSTEM_TOOLS'] = '1'
         log = str(self.root / 'installs')
         record = ('import json, os, sys\n'
                   f'open({log!r}, "a").write(json.dumps(sys.argv) + "\\n")\n')
@@ -700,6 +703,50 @@ class Terminal(unittest.TestCase):
         self.expect('Install mpv')
         self.quit()
 
+    def private_tools(self):
+        if sys.platform != 'darwin' or int(os.uname().release.split('.')[0]) < 24:
+            self.skipTest('requires macOS 15 or later')
+        root = self.root / 'data' / 'groovy-cli' / 'tools'
+        programs = [root / 'mpv/v0.42.0/mpv.app/Contents/MacOS/mpv',
+                    root / 'yt-dlp/2026.12.12/yt-dlp_macos', root / 'deno/v2.9.10/deno']
+        for program in programs:
+            program.parent.mkdir(parents=True, mode=0o700)
+        return programs
+
+    def test_private_playback_tools_for_links(self):
+        mpv, ytdlp, deno = self.private_tools()
+        self.fake()
+        (self.root / 'mpv').rename(mpv)
+        self.fake_extractor()
+        (self.root / 'yt-dlp').rename(ytdlp)
+        Path(self.tool('deno', '')).rename(deno)
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.live_extractor()
+        self.shows('Playing', 'Demo[2J')
+        args = json.loads((self.root / 'args').read_text())
+        self.assertIn(f'--script-opts-append=ytdl_hook-ytdl_path={ytdlp.resolve()}', args)
+        self.assertIn(f'--ytdl-raw-options-append=js-runtimes=deno:{deno.resolve()}', args)
+        self.quit()
+
+    def test_system_tools_flag_skips_private_mpv(self):
+        mpv, _, _ = self.private_tools()
+        Path(self.tool('private', 'raise SystemExit("private mpv ran")')).rename(mpv)
+        self.load(args=['--system-tools'])
+        self.shows('Playing', 'Demo[2J')
+        self.quit()
+
+    def test_private_setup_is_offered_for_missing_mpv(self):
+        self.private_tools()
+        (self.root / 'empty.mp3').touch()
+        self.launch()
+        self.send('lempty.mp3\r')
+        self.expect('groovy-cli setup')
+        self.arm()
+        self.send('n')
+        self.expect('i install')
+        self.quit()
+
     def test_install_runs_exact_command_after_i_and_y(self):
         self.fake()
         (self.root / 'mpv').rename(self.root / 'staged')
@@ -872,7 +919,7 @@ class Terminal(unittest.TestCase):
                      '--ytdl-format=bestaudio/best', '--no-terminal',
                      '--input-terminal=no', '--no-video', '--idle=yes',
                      '--prefetch-playlist=no', '--autoload-files=no',
-                     '--script-opts=ytdl_hook-ytdl_path=yt-dlp']:
+                     f'--script-opts-append=ytdl_hook-ytdl_path={self.root / "yt-dlp"}']:
             self.assertIn(flag, args)
         # Options unknown to older mpv go in an included file, where they aren't fatal.
         include = next(a.split('=', 1)[1] for a in args if a.startswith('--include='))

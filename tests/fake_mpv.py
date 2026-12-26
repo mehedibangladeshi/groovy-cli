@@ -4,7 +4,6 @@ import select
 import signal
 import socket
 import sys
-import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -16,10 +15,12 @@ Path('stdin').write_text(json.dumps([info.st_dev, info.st_ino, sys.stdin.seekabl
 Path('pid').write_text(str(os.getpid()))
 Path('args').write_text(json.dumps(sys.argv[1:]))
 endpoint = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--input-ipc-server='))
-if '--ytdl=yes' in sys.argv and shutil.which('yt-dlp'):
+if '--ytdl=yes' in sys.argv:
     # Mirror real mpv: a link extractor runs as a child inside mpv's process group.
+    prefix = '--script-opts-append=ytdl_hook-ytdl_path='
+    path = next(a[len(prefix):] for a in sys.argv if a.startswith(prefix))
     extractor = subprocess.Popen(
-        ['yt-dlp'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        [path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL)
     Path('extractor.tmp').write_text(str(extractor.pid))
     Path('extractor.tmp').replace('extractor.pid')

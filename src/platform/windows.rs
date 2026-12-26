@@ -50,6 +50,7 @@ use windows_sys::{
                 SetInformationJobObject, TerminateJobObject,
             },
             Pipes::GetNamedPipeServerProcessId,
+            SystemInformation::GetSystemDirectoryW,
             Threading::{
                 CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateEventW, OpenProcess, OpenThread,
                 PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, THREAD_SUSPEND_RESUME,
@@ -383,8 +384,7 @@ pub fn install_commands<'a>(packages: &[&'a str]) -> Option<(Vec<Vec<OsString>>,
     Some((vec![argv(&winget, &args)], vec![ytdlp]))
 }
 
-pub fn player_command() -> io::Result<Command> {
-    let program = find_program("mpv.exe").ok_or(io::ErrorKind::NotFound)?;
+pub fn player_command(program: PathBuf) -> io::Result<Command> {
     let dir = program.parent().ok_or(io::ErrorKind::NotFound)?.to_owned();
     let mut command = Command::new(program);
     // Keep the user's directory out of every search mpv or its children make.
@@ -394,18 +394,19 @@ pub fn player_command() -> io::Result<Command> {
     Ok(command)
 }
 
-/// Gives mpv the exact yt-dlp to run.
-pub fn ytdl_option(private_dir: &Path) -> String {
-    // A missing yt-dlp becomes a path that cannot exist in our empty directory,
-    // so mpv never searches for one. ';' separates entries in this option.
-    let program = find_program("yt-dlp.exe")
-        .filter(|path| !path.to_string_lossy().contains(';'))
-        .unwrap_or_else(|| private_dir.join("yt-dlp-not-found.exe"));
-    // -append takes the whole value, so commas in the path are safe.
-    format!(
-        "--script-opts-append=ytdl_hook-ytdl_path={}",
-        program.display()
-    )
+pub fn system_directory() -> io::Result<PathBuf> {
+    let mut path = vec![0u16; 260];
+    loop {
+        // SAFETY: the buffer is writable for the length passed to the API.
+        let written = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+        if written == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if written < path.len() {
+            return Ok(OsString::from_wide(&path[..written]).into());
+        }
+        path.resize(written + 1, 0);
+    }
 }
 
 // IPC.

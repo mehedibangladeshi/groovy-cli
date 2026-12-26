@@ -232,12 +232,8 @@ pub fn install_commands<'a>(packages: &[&'a str]) -> Option<(Vec<Vec<OsString>>,
     Some((vec![command], packages.to_vec()))
 }
 
-pub fn player_command() -> io::Result<Command> {
-    Ok(Command::new("mpv"))
-}
-
-pub fn ytdl_option(_private_dir: &Path) -> String {
-    "--script-opts=ytdl_hook-ytdl_path=yt-dlp".into()
+pub fn player_command(program: PathBuf) -> io::Result<Command> {
+    Ok(Command::new(program))
 }
 
 // IPC.

@@ -303,10 +303,14 @@ impl Screen<'_> {
         };
         let mut lines = vec![Self::header(style, state.into(), String::new(), width)];
         lines.push(match offer.done {
+            Some(true) if offer.private_only => vec![(PLAIN, "   Press space to retry".into())],
             Some(true) => vec![(
                 PLAIN,
                 "   Press space to retry; if still missing, open a new terminal".into(),
             )],
+            _ if offer.private_only => {
+                vec![(RED, format!("   Install {} with setup", offer.missing))]
+            }
             _ => vec![(RED, format!("   Install {} and check PATH", offer.missing))],
         });
         if !offer.commands.is_empty() && offer.done != Some(true) {

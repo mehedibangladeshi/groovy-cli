@@ -99,7 +99,12 @@ function Install-Release {
         Write-Host "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + ';$($binDir.Replace("'", "''"))', 'User')"
     }
 
-    Test-Dependencies
+    try {
+        & $destination setup
+        if (-not $? -or $LASTEXITCODE -ne 0) { throw 'Playback tool setup failed' }
+    } catch {
+        Write-Host "Playback tool setup failed. Rerun groovy-cli setup; $Name itself is installed."
+    }
 }
 
 # Downloads one file. Redirects are followed by hand so that every hop can be checked:
@@ -144,74 +149,6 @@ function Save-Url([string]$Url, [string]$Path) {
         }
     }
     throw "Too many redirects: $Url"
-}
-
-function Test-Dependencies {
-    $missing = @('mpv', 'yt-dlp' | Where-Object { -not (Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue) })
-    $hasScoop = [bool](Get-Command scoop -ErrorAction SilentlyContinue)
-    $hasWinget = [bool](Get-Command winget -ErrorAction SilentlyContinue)
-
-    if ($missing.Count -gt 0) {
-        Write-Host ''
-        Write-Host "Missing programs needed for playback: $($missing -join ' ')"
-
-        # Each entry is one command: the program followed by its arguments.
-        $commands = @()
-        if ($hasScoop) {
-            # mpv is in the "extras" bucket; adding a bucket needs git.
-            if ($missing -contains 'mpv') { $commands += , @('scoop', 'bucket', 'add', 'extras') }
-            $commands += , (@('scoop', 'install') + $missing)
-        } elseif ($hasWinget) {
-            if ($missing -contains 'mpv') {
-                # Never run for the user: the winget package downloads from a third party.
-                Write-Host 'Install mpv yourself: https://mpv.io/installation/'
-                Write-Host '  or: winget install --exact --id shinchiro.mpv (third-party download; may not add mpv to PATH)'
-            }
-            if ($missing -contains 'yt-dlp') {
-                $commands += , @('winget', 'install', '--exact', '--id', 'yt-dlp.yt-dlp')
-            }
-        }
-
-        if ($commands.Count -eq 0 -and -not $hasWinget) {
-            Write-Host 'Install them with scoop or winget, or from their project pages, and keep them on PATH.'
-        } elseif ($commands.Count -gt 0) {
-            Write-Host 'To install:'
-            foreach ($command in $commands) { Write-Host "  $($command -join ' ')" }
-
-            if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
-                $answer = ''
-                try { $answer = Read-Host 'Run that now? [y/N]' } catch { $answer = '' }
-                if ($answer -match '^(y|yes)$') {
-                    # A tool writing to stderr must not abort the script.
-                    $ErrorActionPreference = 'Continue'
-                    foreach ($command in $commands) {
-                        $program = $command[0]
-                        $arguments = $command[1..($command.Count - 1)]
-                        $global:LASTEXITCODE = 0
-                        try {
-                            & $program @arguments
-                            if (-not $? -or $LASTEXITCODE -ne 0) {
-                                Write-Host "Failed (exit code $LASTEXITCODE): $($command -join ' ')"
-                            }
-                        } catch {
-                            Write-Host "Failed: $_"
-                        }
-                    }
-                    $ErrorActionPreference = 'Stop'
-                    Write-Host 'Open a new terminal and check that mpv and yt-dlp run.'
-                } else {
-                    Write-Host 'Skipped.'
-                }
-            }
-        }
-    }
-
-    if (-not (Get-Command deno -ErrorAction SilentlyContinue)) {
-        Write-Host ''
-        Write-Host 'Note: for some sites yt-dlp also needs a JavaScript runtime such as deno.'
-        if ($hasScoop) { Write-Host '  scoop install deno' }
-        elseif ($hasWinget) { Write-Host '  winget install --exact --id DenoLand.Deno' }
-    }
 }
 
 Install-Release

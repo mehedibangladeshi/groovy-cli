@@ -1,4 +1,7 @@
-use crate::platform::{self, Endpoint, IpcStream, Process};
+use crate::{
+    platform::{self, Endpoint, IpcStream, Process},
+    tools,
+};
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -72,17 +75,25 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn open(source: Source) -> io::Result<Self> {
+    pub fn open(source: Source, system_tools: bool) -> io::Result<Self> {
+        let mpv = tools::resolve("mpv", system_tools).ok_or(io::ErrorKind::NotFound)?;
         let endpoint = Endpoint::new()?;
-        let mut command = platform::player_command()?;
+        let mut command = platform::player_command(mpv)?;
         let link = matches!(&source, Source::Link(_));
         let (initial_timeout, load_timeout) = if link {
             debug_link_timeout().map_or((LINK_LIST_TIMEOUT, LINK_TIMEOUT), |wait| (wait, wait))
         } else {
             (FILE_TIMEOUT, FILE_TIMEOUT)
         };
-        let ytdl = platform::ytdl_option(endpoint.dir());
         if link {
+            let ytdlp = tools::resolve("yt-dlp", system_tools)
+                .ok_or_else(|| io::Error::other("yt-dlp disappeared before playback"))?;
+            let ytdlp = ytdlp
+                .to_str()
+                .filter(|path| !path.contains(';'))
+                .ok_or_else(|| io::Error::other("yt-dlp path cannot be passed to mpv"))?;
+            // -append takes one key/value pair; commas in paths are not list delimiters.
+            command.arg(format!("--script-opts-append=ytdl_hook-ytdl_path={ytdlp}"));
             // Some of these options are unknown to older mpv, which lacks the scripts
             // too. Unknown command-line options are fatal; in an included file they aren't.
             let optional = endpoint.dir().join("optional.conf");
@@ -105,8 +116,15 @@ impl Player {
                 "--ytdl-format=bestaudio/best",
                 // yes-playlist= drops mpv's --no-playlist, so a video+list link queues the list.
                 "--ytdl-raw-options=ignore-config=,no-cache-dir=,yes-playlist=",
-                ytdl.as_str(),
             ]);
+            // System Deno is already on PATH; don't pass a newer yt-dlp flag
+            // to a possibly older system yt-dlp unless a private path is needed.
+            if !system_tools && let Some(deno) = tools::private("deno") {
+                let deno = deno
+                    .to_str()
+                    .ok_or_else(|| io::Error::other("deno path cannot be passed to mpv"))?;
+                command.arg(format!("--ytdl-raw-options-append=js-runtimes=deno:{deno}"));
+            }
         } else {
             command.args([
                 "--no-config",
@@ -126,6 +144,10 @@ impl Player {
                 "--demuxer-lavf-o=protocol_whitelist=none",
                 "--demuxer-lavf-o-append=format_whitelist=mp3,flac,wav,aac,ogg,mov,mp4,m4a,3gp,3g2,mj2,aiff,matroska,webm",
             ]);
+        }
+        #[cfg(debug_assertions)]
+        if std::env::var_os("GROOVY_CLI_DEBUG_NULL_AUDIO").is_some_and(|value| value == "1") {
+            command.arg("--ao=null");
         }
         command
             .arg(format!("--input-ipc-server={}", endpoint.path().display()))

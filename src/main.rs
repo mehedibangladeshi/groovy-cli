@@ -22,6 +22,7 @@ mod history;
 mod install;
 mod mpv;
 mod platform;
+mod tools;
 mod view;
 
 use mpv::Source;
@@ -484,14 +485,16 @@ impl Status {
     }
 }
 
-const USAGE: &str = "Usage: groovy-cli [--color | --no-color] [--minimal] [-h | --help]\n";
+const USAGE: &str = "Usage: groovy-cli [--color | --no-color] [--minimal] [--system-tools] [-h | --help]\n       groovy-cli setup\n";
 
 const HELP: &str = "
 Options:
   --color       use color, even if NO_COLOR is set
   --no-color    no color
   --minimal     minimal mode for this run (or GROOVY_CLI_MINIMAL=1)
+  --system-tools  use tools on PATH only (or GROOVY_CLI_SYSTEM_TOOLS=1)
   -h, --help    show this help
+  setup         install pinned playback tools where available
 
 Keys:
   l        open a file or link
@@ -507,11 +510,29 @@ Keys:
 ";
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "setup") {
+        args.next();
+        if args.next().is_some() {
+            diagnostic(format_args!("{USAGE}"));
+            return ExitCode::FAILURE;
+        }
+        return match tools::setup() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Setup failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // NO_COLOR (https://no-color.org) sets the default; the flags override it.
     let mut color = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
     let mut minimal = std::env::var_os("GROOVY_CLI_MINIMAL").is_some_and(|value| value == "1");
-    for arg in std::env::args_os().skip(1) {
+    let mut system_tools =
+        std::env::var_os("GROOVY_CLI_SYSTEM_TOOLS").is_some_and(|value| value == "1");
+    for arg in args {
         match arg.to_str() {
+            Some("--system-tools") => system_tools = true,
             Some("--color") => color = true,
             Some("--no-color") => color = false,
             Some("--minimal") => minimal = true,
@@ -527,7 +548,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    match run(color, minimal) {
+    match run(color, minimal, system_tools) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             diagnostic(format_args!("Error: {error}\n"));
@@ -610,7 +631,7 @@ fn drain_input(held: &mut Vec<char>) -> io::Result<bool> {
     Ok(typed)
 }
 
-fn run(color: bool, minimal_override: bool) -> io::Result<()> {
+fn run(color: bool, minimal_override: bool, system_tools: bool) -> io::Result<()> {
     // Declared first so it outlives the terminal guard; released for installers.
     let mut stdout = Some(platform::nonblocking_stdout()?);
     config::migrate();
@@ -721,14 +742,15 @@ fn run(color: bool, minimal_override: bool) -> io::Result<()> {
                             ..Default::default()
                         };
                         // mpv starts without yt-dlp and then can't load the link.
-                        if link && platform::find_tool("yt-dlp").is_none() {
-                            let mpv = platform::find_tool("mpv").is_none();
-                            status.offer = Some(install::Offer::new(mpv, true));
+                        if link && tools::resolve("yt-dlp", system_tools).is_none() {
+                            let mpv = tools::resolve("mpv", system_tools).is_none();
+                            status.offer = Some(install::Offer::new(mpv, true, system_tools));
                         } else {
-                            match mpv::Player::open(source) {
+                            match mpv::Player::open(source, system_tools) {
                                 Ok(p) => player = Some(p),
                                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                                    status.offer = Some(install::Offer::new(true, false));
+                                    status.offer =
+                                        Some(install::Offer::new(true, false, system_tools));
                                 }
                                 Err(_) => status.message = "Cannot start mpv; check installation",
                             }

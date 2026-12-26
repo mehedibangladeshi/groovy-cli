@@ -86,6 +86,20 @@ main() {
             ;;
     esac
 
+    private_ready=no
+    if [ "$os" = Darwin ]; then
+        if "$bin_dir/$NAME" setup; then
+            private_ready=yes
+        else
+            say "Playback tool setup failed. Rerun '$bin_dir/$NAME setup'; $NAME itself is installed." >&2
+        fi
+        # Older Macs still need system mpv. All downloads are handled by setup.
+        version=$(SYSTEM_VERSION_COMPAT=0 /usr/bin/sw_vers -productVersion 2>/dev/null || true)
+        major=${version%%.*}
+        if [ "${major:-0}" -ge 15 ] 2>/dev/null; then
+            return 0
+        fi
+    fi
     check_dependencies
 }
 
@@ -177,6 +191,7 @@ pick_manager() {
 }
 
 deno_note() {
+    [ "$private_ready" != yes ] || return 0
     have deno && return 0
     say ""
     say "Note: for some sites yt-dlp also needs a JavaScript runtime such as deno."
@@ -190,7 +205,7 @@ deno_note() {
 check_dependencies() {
     missing=''
     have mpv || missing=mpv
-    have yt-dlp || missing="${missing:+$missing }yt-dlp"
+    [ "$private_ready" = yes ] || have yt-dlp || missing="${missing:+$missing }yt-dlp"
 
     if [ -z "$missing" ]; then
         pick_manager
