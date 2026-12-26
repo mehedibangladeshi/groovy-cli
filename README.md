@@ -25,7 +25,7 @@ Windows is new and little tested. macOS Intel and Linux x64 are lightly tested.
 
 If `groovy-cli` isn't found, follow the installer's `PATH` instructions and open a new terminal.
 
-On macOS 15+ and Windows, the installer runs `groovy-cli setup` to install pinned private `mpv`, `yt-dlp` and, if missing from `PATH`, `deno`. Linux uses system tools; older macOS needs system `mpv` but can use private `yt-dlp` and `deno`. See [tool locations and sizes](docs/install.md#playback-tools). Use `--system-tools` to use `PATH` only.
+On macOS 15+ and Windows, `groovy-cli setup` installs pinned private `mpv`, `yt-dlp` and, if missing from `PATH`, `deno`. The installer runs setup for you. All three take about 335 MB on Apple silicon; see [tool locations and sizes](docs/install.md#playback-tools). Linux uses system tools, so keep `yt-dlp` current (old distribution packages often fail on links); older macOS uses system `mpv` but can use private `yt-dlp` and `deno`. For playback with only `PATH` tools, use `--system-tools`.
 
 ## First run
 Run `groovy-cli`, press **L**, then paste a link or file path and press **Enter**. In the player, enter paths literally (no shell quoting or `~` expansion). Or pass a file, link or playlist on the command line: `groovy-cli "my track.wav"`.

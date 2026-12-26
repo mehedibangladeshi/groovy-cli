@@ -34,11 +34,22 @@ You can download either script and read it before running it.
 - After a successful install, the script tries to remove the old `groovy-play` binary only from its previous default install folder (or from `INSTALL_BIN_DIR` if set). On Windows, remove the old folder from your user `PATH` yourself if it is still listed.
 - The script downloads the archive and `SHA256SUMS` and installs nothing if the checksum is missing or does not match. Both come from the same release, so this detects corrupted or mismatched downloads; it is not a signature.
 - Your shell profile and `PATH` are not edited. The script tells you if the directory is not on `PATH`.
-- `mpv` and `yt-dlp` are separate projects and are required for playback. If either is missing, the script shows the package manager command (Homebrew, apt, dnf, pacman, scoop or winget) and runs it only if you answer yes. On Windows without scoop, `mpv` is never installed for you: see <https://mpv.io/installation/>. Without a terminal it only prints the command. That command may ask for your `sudo` password or for elevation.
-- The player makes the same offer when `mpv` (or, for a link, `yt-dlp`) is missing: it shows the command and runs it only after you press **I**, then **Y**.
-- For some sites `yt-dlp` also needs a JavaScript runtime such as `deno`. The script mentions it but does not install it itself (a package manager may pull it in as a dependency).
+- The macOS and Windows scripts run `groovy-cli setup` after installing the app. If setup fails, the app stays installed; rerun `groovy-cli setup` to retry. On Linux and older macOS the shell installer offers to install missing system dependencies when it finds a supported package manager. It runs the package manager only if you confirm, and the command may require `sudo`.
 
-Windows package notes: scoop's `mpv` is in the `extras` bucket (adding it needs `git`). The winget id `shinchiro.mpv` downloads from a third party and has not been verified to put `mpv` on `PATH`, so the script only prints it. The Windows commands are little tested.
+## Playback tools
+
+`mpv` handles playback, `yt-dlp` is needed for links, and some links also require a JavaScript runtime such as `deno`. `groovy-cli setup` downloads and verifies version-pinned tools without adding them to `PATH`:
+
+| Platform | Private tools | Location |
+| --- | --- | --- |
+| macOS 15+ | `mpv`, `yt-dlp`, `deno` | `$XDG_DATA_HOME/groovy-cli/tools` or `~/.local/share/groovy-cli/tools` |
+| Older macOS | `yt-dlp`, `deno`; install `mpv` on `PATH` | Same as macOS 15+ |
+| Windows x64 | `mpv`, `yt-dlp`, `deno` | `%LOCALAPPDATA%\groovy-cli\tools` |
+| Linux | None; install `mpv` and `yt-dlp` on `PATH` | System package locations |
+
+`setup` skips the private `deno` download if it finds `deno` on `PATH`. On Apple silicon, all three together downloaded 144 MB and occupied 335 MB of installed file content (115 MB `mpv`, 136 MB `yt-dlp`, 84 MB `deno`); the app itself was 1.37 MB. These are [measured sizes](performance.md#install-size-and-setup-time), not estimates for Intel or Windows.
+
+The player prefers private tools when available and otherwise uses system tools. Use `groovy-cli --system-tools` (or set `GROOVY_CLI_SYSTEM_TOOLS=1`) to use only tools on `PATH`. Run `groovy-cli doctor` to see which tools it finds, their locations and versions; use `groovy-cli --system-tools doctor` to inspect the system tools only. When a required tool is missing, the player offers setup or system installation when available; press **I**, then **Y** to run the offered commands.
 
 ### Options
 
@@ -70,7 +81,7 @@ curl -fsSL https://raw.githubusercontent.com/mehedibangladeshi/groovy-cli/HEAD/i
 
    On Windows, compare `Get-FileHash .\groovy-cli-x86_64-pc-windows-msvc.zip` with the matching line in `SHA256SUMS`.
 3. Extract and move `groovy-cli` (or `groovy-cli.exe`) to a directory on `PATH`.
-4. Install `mpv` and `yt-dlp` and keep them on `PATH`.
+4. Run `groovy-cli setup` on macOS or Windows, or install the [system tools](#playback-tools) your platform needs.
 
 The binaries are not code-signed or notarized, so macOS or Windows may warn about or block a file downloaded with a browser.
 
@@ -82,11 +93,11 @@ With a current stable Rust toolchain (edition 2024, Rust 1.85 or newer):
 cargo install --git https://github.com/mehedibangladeshi/groovy-cli --locked
 ```
 
-This puts the binary in Cargo's bin directory (`~/.cargo/bin` by default). It does not install `mpv` or `yt-dlp`. If you installed `groovy-play` with Cargo, run `cargo uninstall groovy-play` after upgrading to remove the old binary.
+This puts the binary in Cargo's bin directory (`~/.cargo/bin` by default). Set up playback tools separately, as described above.
 
 ## Using Groovy CLI
 
-Run `groovy-cli` in a terminal (stdout must be a TTY). Press **L**, paste a link or file path and press **Enter**; **Esc** cancels. Paths are literal: no shell quoting or `~` expansion.
+Run `groovy-cli` in a terminal (stdout must be a TTY). Press **L**, paste a link or file path and press **Enter**; **Esc** cancels. Paths typed into the player are literal: no shell quoting or `~` expansion. To play a file, link or playlist directly, pass it as an argument, e.g. `groovy-cli "my track.wav"`. Use `--` before an argument that looks like an option or subcommand.
 
 | Key | Action |
 | --- | --- |
@@ -100,9 +111,14 @@ Run `groovy-cli` in a terminal (stdout must be a TTY). Press **L**, paste a link
 | R | Recent history (see below) |
 | H | Show/hide help (Esc also closes it); while it is open only H, Esc, R, M, Q and Ctrl-C act |
 | M | Toggle minimal mode (remembered) |
+| + (or =) / - | Raise/lower volume by 5 percentage points (remembered) |
+| 0 | Mute/unmute |
+| Z | Toggle shuffle for a playlist |
+| O | Cycle repeat: off, all, one |
+| B | Start the current item over, if seekable |
 | Q / Ctrl-C | Stop playback and exit |
 
-**R** lists the last 10 files, links and playlists that started playing, newest first; a playlist is one entry. Up/down selects, **Enter** plays it from the beginning, **D** removes it, **X** then **Y** clears the list, and **Esc** or **R** closes it. Music keeps playing while the list is open. It is kept in the file `groovy-cli/history` in the config folder described below, readable only by you on macOS and Linux; it holds the links and file paths you opened.
+**R** lists the last 10 files, links and playlists that started playing, newest first; a playlist is one entry. Up/down selects, **Enter** plays the selection, **D** removes it, **X** then **Y** clears the list, and **Esc** or **R** closes it. Music keeps playing while the list is open. It is kept in the file `groovy-cli/history` in the config folder described below, readable only by you on macOS and Linux; it holds the links and file paths you opened.
 
 The player takes the whole screen (the terminal's alternate screen) and draws from the top left; quitting brings back your previous screen and scrollback untouched. The cursor is hidden except while you type a file or link. An install you confirm runs on the normal screen, then the player returns and reports the result; the installer's full output is there after you quit. Narrow terminals shorten titles and drop the less important key hints.
 
@@ -112,7 +128,9 @@ Color follows your terminal's 16-color theme. Turn it off with `--no-color` or t
 groovy-cli --no-color
 ```
 
-`groovy-cli -h` (or `--help`) prints the usage, options and keys.
+A seekable file or link at least 10 minutes long can resume when reopened, including from Recent. Positions before 10 seconds and in the last 30 seconds aren't kept. Playlists don't resume. Press **B** to start over and clear the saved position.
+
+`groovy-cli -h` (or `--help`) prints the usage, options and keys. `groovy-cli -v` (or `--version`) prints the app version.
 
 The Groovy CLI logo sits above the player, with small animations: one of five startup animations is chosen at random (any key skips it), a wave while checking or loading, bouncing bars while playing (decorative; they do not follow the audio) and a short skip on errors. The logo is hidden when the terminal is too narrow or short for it. Minimal mode turns all of this off and keeps a plain spinner. **M** remembers it by creating or deleting the empty file `groovy-cli/minimal` in `$XDG_CONFIG_HOME` (absolute paths only), else `~/.config`, or in `%APPDATA%` on Windows. `--minimal` or `GROOVY_CLI_MINIMAL=1` turns it on for one run without saving the override.
 
@@ -121,19 +139,19 @@ On startup, Groovy CLI tries to move `minimal` and `history` from the `groovy-pl
 ## Sources and limitations
 
 - Links are passed to mpv with its bundled extractor enabled. It invokes `yt-dlp` with audio selection `bestaudio/best`; no video is displayed.
-- A link may resolve to a single item or a playlist. A video link that also names a playlist (`...watch?v=ID&list=ID`) queues the whole list and starts at the linked video. Playlist items advance automatically; N/P move through them.
+- A link may resolve to a single item or a playlist. Playlist items advance automatically; N/P move through them.
 - While a queue plays, the player shows the position (for example `3 of 12`) above the item's title. The title comes from the item's metadata, falling back to mpv's media title, then to the submitted link or file name. A previous item's title is never shown for the next one.
 - The player shows a wave while loading and flat bars while buffering (a spinner for both in minimal mode), with the seconds waited. The glyphs are `▶` playing, `⏸` paused and `■` finished or stopped.
 - A large playlist can take longer to extract before its first item starts. The initial link load, including playlist expansion, has a 120-second timeout; each later playlist item has 30 seconds. A timeout shows an error, and S cancels a load at any time.
 - Network access, format support, authentication, and site availability depend on `yt-dlp` and the source. The CLI does not bypass paywalls, DRM, or access controls. Use media you are authorized to access.
 - Unsupported schemes and malformed links are rejected. Extraction and buffering may take a few seconds; failed loads show an error in the terminal.
-- Local audio files are checked and passed to mpv by descriptor, with extraction disabled.
+- Local audio files are checked before they are passed to mpv, with extraction disabled.
 - Local `.m3u` files must be UTF-8, at most 64 KiB and 64 audio entries. Entries are local paths relative to the playlist; every entry is checked before playback.
 - Replacing playback stops the old player. Quitting, interrupting, terminal closure, or IPC failure stops the player and its owned link-extractor process group.
 
 ## Build from a checkout
 
-Install `mpv` and `yt-dlp`, then run `cargo run --release --locked`. The built binary is `target/release/groovy-cli`. Checks:
+Run `cargo build --release --locked`, then set up the [playback tools](#playback-tools) for your platform using `target/release/groovy-cli` as the app. Checks:
 
 ```sh
 cargo fmt --check
@@ -144,16 +162,14 @@ cargo build --release --offline --locked
 
 The tests use a pseudo-terminal, a fake mpv and inert fixtures; they do not access remote media or verify audible output.
 
+## Update
+
+The first upgrade from 0.2.0 is a manual reinstall: run the install command above and change scripts from `groovy-play` to `groovy-cli` (and from `GROOVY_PLAY_MINIMAL` to `GROOVY_CLI_MINIMAL`). If you installed the old app with Cargo, run `cargo uninstall groovy-play` after upgrading.
+
+For a standalone install, quit the player and run `groovy-cli update --check` to report whether a newer app release is available without installing anything. Run `groovy-cli update` to install it. The update verifies the archive against `SHA256SUMS` from the same release origin; this is not a signature. An app upgrade runs the new version's setup to pick up any changed pins. `update` also attempts to refresh private `yt-dlp` when applicable, even when the app is current. Update system tools with their own package manager or installer. To upgrade a Cargo install, rerun the Cargo install command instead.
+
 ## Uninstall
 
-```sh
-rm ~/.local/bin/groovy-cli
-```
+Run `groovy-cli uninstall` for a standalone install. It asks before removing the binary and its private tools and asks separately whether to remove history, minimal mode and volume settings. It leaves `PATH` and system tools alone. Remove a dedicated install directory from `PATH` yourself if you no longer need it.
 
-```powershell
-Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\groovy-cli"
-```
-
-To remove your settings and recent history, also delete the `groovy-cli` config folder: `~/.config/groovy-cli` (or under `$XDG_CONFIG_HOME`), or `%APPDATA%\groovy-cli` on Windows.
-
-If you added that directory to your user `PATH`, remove it again. If you used Cargo, run `cargo uninstall groovy-cli`. Remove `mpv`, `yt-dlp` and `deno` with your package manager only if nothing else needs them.
+For a Cargo install, use `cargo uninstall groovy-cli`. If you also want to remove private tools or settings manually, use the [tool directory](#playback-tools) and the `groovy-cli` config folder (`$XDG_CONFIG_HOME` or `~/.config` on Unix, `%APPDATA%` on Windows).
