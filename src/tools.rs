@@ -4,10 +4,14 @@ use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::{self, File, Metadata},
-    io,
-    path::{Path, PathBuf},
+    io::{self, Read},
+    path::{Component, Path, PathBuf},
     process::Command,
+    time::Duration,
 };
+
+pub(crate) const UPDATE_SETUP_ENV: &str = "GROOVY_CLI_UPDATE_SETUP";
+pub(crate) const YTDLP_VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 struct Pin {
@@ -137,7 +141,7 @@ fn pins() -> &'static [Pin] {
     }
 }
 
-fn absolute_env(name: &str) -> Option<PathBuf> {
+pub(crate) fn absolute_env(name: &str) -> Option<PathBuf> {
     env::var_os(name)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -151,7 +155,22 @@ fn data_home() -> Option<PathBuf> {
     }
 }
 
-fn is_reparse(data: &Metadata) -> bool {
+pub(crate) fn uninstall_path(base: Option<PathBuf>, suffix: &str) -> io::Result<Option<PathBuf>> {
+    let Some(base) = base else { return Ok(None) };
+    // Like setup and config migration, resolve only the user-selected base.
+    // The app path beneath it is subsequently checked without following links.
+    match base.canonicalize() {
+        Ok(base) => Ok(Some(base.join(suffix))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn tools_dir() -> io::Result<Option<PathBuf>> {
+    uninstall_path(data_home(), "groovy-cli/tools")
+}
+
+pub(crate) fn is_reparse(data: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -162,7 +181,79 @@ fn is_reparse(data: &Metadata) -> bool {
     data.file_type().is_symlink()
 }
 
-fn directory(path: &Path) -> io::Result<()> {
+pub(crate) struct PathGuard {
+    #[cfg(windows)]
+    _directories: Vec<File>,
+}
+
+impl PathGuard {
+    fn release(self) {} // Close Windows directory handles before removing their directories.
+}
+
+// Walk from the root down. On Windows hold directory handles without delete
+// sharing; on Unix require trusted owners and reject non-sticky writable parents.
+// Leave the last component unpinned when the caller needs to rename or remove it.
+pub(crate) fn guard_path(path: &Path, pin_leaf: bool) -> io::Result<PathGuard> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(io::Error::other("Expected an absolute path without '..'"));
+    }
+    let parts: Vec<_> = path.ancestors().filter(|part| part.has_root()).collect();
+    #[cfg(windows)]
+    let mut directories = Vec::new();
+    for part in parts.into_iter().rev() {
+        let pin = part != path || pin_leaf;
+        let data = fs::symlink_metadata(part)?;
+        if is_reparse(&data) || (pin && !data.is_dir()) {
+            return Err(io::Error::other(format!(
+                "Refusing linked or invalid path: {part:?}"
+            )));
+        }
+        #[cfg(unix)]
+        if pin {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            if (data.uid() != uid && data.uid() != 0)
+                || (data.mode() & 0o022 != 0 && data.mode() & 0o1000 == 0)
+            {
+                let fix = if data.uid() == uid && data.mode() & 0o022 == 0o020 {
+                    "; remove group write permission (chmod g-w) and retry"
+                } else {
+                    ""
+                };
+                return Err(io::Error::other(format!(
+                    "Untrusted parent directory: {part:?}{fix}"
+                )));
+            }
+        }
+        #[cfg(windows)]
+        if pin {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            let dir = File::options()
+                .access_mode(FILE_LIST_DIRECTORY)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(part)?;
+            let info = dir.metadata()?;
+            if !info.is_dir() || is_reparse(&info) {
+                return Err(io::Error::other(format!(
+                    "Refusing linked or invalid directory: {part:?}"
+                )));
+            }
+            directories.push(dir);
+        }
+    }
+    Ok(PathGuard {
+        #[cfg(windows)]
+        _directories: directories,
+    })
+}
+
+pub(crate) fn directory(path: &Path) -> io::Result<()> {
     let data = fs::symlink_metadata(path)?;
     if !data.is_dir() || is_reparse(&data) {
         return Err(io::Error::other(format!(
@@ -199,7 +290,7 @@ fn make_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-fn executable(path: &Path) -> bool {
+pub(crate) fn executable(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|data| {
         #[cfg(unix)]
         {
@@ -212,8 +303,8 @@ fn executable(path: &Path) -> bool {
     })
 }
 
-fn installed(root: &Path, pin: Pin) -> Option<PathBuf> {
-    let path = root.join(pin.name).join(pin.version).join(pin.executable);
+fn installed(root: &Path, pin: Pin, version: &str) -> Option<PathBuf> {
+    let path = root.join(pin.name).join(version).join(pin.executable);
     for parent in path.parent()?.ancestors() {
         directory(parent).ok()?;
         if parent == root {
@@ -221,6 +312,52 @@ fn installed(root: &Path, pin: Pin) -> Option<PathBuf> {
         }
     }
     None
+}
+
+// GitHub app tags are stable semver; yt-dlp uses dates and sometimes a
+// fourth numeric revision. No suffixes may become URL or directory components.
+pub(crate) fn version(text: &str, dated: bool) -> Option<[u32; 4]> {
+    let mut numbers = [0; 4];
+    let count = text.split('.').count();
+    if count != 3 && !(dated && count == 4) {
+        return None;
+    }
+    for (slot, part) in numbers.iter_mut().zip(text.split('.')) {
+        if part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (!dated && part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    Some(numbers)
+}
+
+fn selected(root: &Path, pin: Pin) -> Option<(String, PathBuf)> {
+    let pinned = installed(root, pin, pin.version).map(|path| (pin.version.to_owned(), path));
+    if pin.name != "yt-dlp" {
+        return pinned;
+    }
+    let parent = root.join(pin.name);
+    if directory(root).is_err() || directory(&parent).is_err() {
+        return pinned;
+    }
+    let minimum = version(pin.version, true)?;
+    fs::read_dir(parent)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let number = version(&name, true)?;
+            (number > minimum).then_some(())?;
+            Some((number, installed(root, pin, &name)?, name))
+        })
+        .max()
+        .map(|(_, path, name)| (name, path))
+        .or(pinned)
 }
 
 pub fn has_pin(name: &str) -> bool {
@@ -233,7 +370,7 @@ pub fn private(name: &str) -> Option<PathBuf> {
     directory(&base).ok()?;
     let app = base.join("groovy-cli");
     directory(&app).ok()?;
-    installed(&app.join("tools"), pin)
+    selected(&app.join("tools"), pin).map(|(_, path)| path)
 }
 
 pub fn resolve(name: &str, system: bool) -> Option<PathBuf> {
@@ -243,7 +380,7 @@ pub fn resolve(name: &str, system: bool) -> Option<PathBuf> {
         .or_else(|| platform::find_tool(name))
 }
 
-fn trusted_command(name: &str, work: &Path) -> io::Result<Command> {
+pub(crate) fn trusted_command(name: &str, work: &Path) -> io::Result<Command> {
     #[cfg(windows)]
     let executable = platform::system_directory()?.join(format!("{name}.exe"));
     #[cfg(unix)]
@@ -272,15 +409,173 @@ fn download_url(url: &str) -> io::Result<String> {
     Ok(url.to_owned())
 }
 
-fn verify(archive: &Path, pin: Pin) -> io::Result<u64> {
+fn curl(work: &Path, local: bool) -> io::Result<Command> {
+    let mut command = trusted_command("curl", work)?;
+    // -q must be first: never read config flags from the environment's home.
+    command.args([
+        "-q",
+        "--proto",
+        if local { "=http" } else { "=https" },
+        "--proto-redir",
+        "=https",
+        "--tlsv1.2",
+        "--globoff",
+        "--max-redirs",
+        "10",
+        "--connect-timeout",
+        "15",
+        "--speed-limit",
+        "1",
+        "--speed-time",
+        "60",
+        "-fsS",
+    ]);
+    if local {
+        command.args(["--noproxy", "*"]);
+    }
+    Ok(command)
+}
+
+fn download(url: &str, path: &Path, local: bool, limit: &str) -> io::Result<()> {
+    let work = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if !curl(work, local)?
+        .args(["-L", "--max-filesize", limit, "-o"])
+        .arg(path)
+        .arg("--")
+        .arg(url)
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other(format!("Download failed: {url}")));
+    }
+    Ok(())
+}
+
+pub(crate) struct Release {
+    base: String,
+    tag: String,
+    local: bool,
+}
+
+impl Release {
+    pub(crate) fn latest(repo: &str, dated: bool, work: &Path) -> io::Result<Self> {
+        let origin = "https://github.com".to_owned();
+        #[cfg(debug_assertions)]
+        let origin = if let Ok(base) = env::var("GROOVY_CLI_DEBUG_RELEASE_BASE") {
+            // Parse and reconstruct it: no credentials, other hosts, or paths.
+            let port = base
+                .strip_prefix("http://127.0.0.1:")
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|p| *p != 0)
+                .ok_or_else(|| {
+                    io::Error::other("Debug release base must be http://127.0.0.1:<port>")
+                })?;
+            format!("http://127.0.0.1:{port}")
+        } else {
+            origin
+        };
+        let local = origin.starts_with("http:");
+        let base = format!("{origin}/{repo}/releases");
+        // Never follow /latest. Accept just a redirect to this repo's tag path.
+        let output = curl(work, local)?
+            .args([
+                "--head",
+                "--max-time",
+                "30",
+                "--output",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+                "--write-out",
+                "%{http_code} %{redirect_url}",
+                "--",
+            ])
+            .arg(format!("{base}/latest"))
+            .output()?;
+        let invalid = || io::Error::other("Invalid latest-release redirect");
+        if !output.status.success() {
+            return Err(io::Error::other("Could not check latest release"));
+        }
+        let text = std::str::from_utf8(&output.stdout).map_err(|_| invalid())?;
+        let (status, location) = text.split_once(' ').ok_or_else(invalid)?;
+        if !matches!(status, "301" | "302" | "303" | "307" | "308") {
+            return Err(invalid());
+        }
+        let tag = location
+            .strip_prefix(&format!("{base}/tag/"))
+            .ok_or_else(invalid)?;
+        let number = if dated {
+            tag
+        } else {
+            tag.strip_prefix('v').ok_or_else(invalid)?
+        };
+        version(number, dated).ok_or_else(invalid)?;
+        Ok(Self {
+            base,
+            tag: tag.into(),
+            local,
+        })
+    }
+
+    pub(crate) fn number(&self) -> &str {
+        self.tag.strip_prefix('v').unwrap_or(&self.tag)
+    }
+
+    pub(crate) fn stage_app(
+        &self,
+        asset: &str,
+        executable: &'static str,
+        work: &Path,
+    ) -> io::Result<PathBuf> {
+        let pin = Pin {
+            name: "groovy-cli",
+            version: "",
+            url: "",
+            sha256: "",
+            executable,
+        };
+        self.stage(asset, "SHA256SUMS", pin, work)
+            .map(|(payload, _)| payload.join(executable))
+    }
+
+    fn stage(&self, asset: &str, sums: &str, pin: Pin, work: &Path) -> io::Result<(PathBuf, u64)> {
+        let url = format!("{}/download/{}", self.base, self.tag);
+        let manifest = work.join(sums);
+        download(&format!("{url}/{sums}"), &manifest, self.local, "1048576")?;
+        let mut text = String::new();
+        File::open(manifest)?
+            .take(1048577)
+            .read_to_string(&mut text)?;
+        if text.len() > 1048576 {
+            return Err(io::Error::other("Checksum list is too large"));
+        }
+        let mut matches = text.lines().filter_map(|line| {
+            let (digest, file) = line.split_once(char::is_whitespace)?;
+            let file = file.trim_start();
+            (file.strip_prefix('*').unwrap_or(file) == asset).then_some(digest)
+        });
+        let digest = matches
+            .next()
+            .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| io::Error::other(format!("No valid checksum for {asset}")))?;
+        if matches.next().is_some() {
+            return Err(io::Error::other(format!("Duplicate checksum for {asset}")));
+        }
+        stage_asset(
+            pin,
+            work,
+            &format!("{url}/{asset}"),
+            &digest.to_ascii_lowercase(),
+            self.local,
+            self.number(),
+        )
+    }
+}
+
+fn verify(archive: &Path, name: &str, expected: &str) -> io::Result<u64> {
     let mut file = File::open(archive)?;
     let mut hash = Sha256::new();
     let bytes = io::copy(&mut file, &mut hash)?;
-    if format!("{:x}", hash.finalize()) != pin.sha256 {
-        return Err(io::Error::other(format!(
-            "Checksum mismatch for {}",
-            pin.name
-        )));
+    if format!("{:x}", hash.finalize()) != expected {
+        return Err(io::Error::other(format!("Checksum mismatch for {name}")));
     }
     Ok(bytes)
 }
@@ -363,34 +658,27 @@ fn tree_size(path: &Path, _tighten_dirs: bool) -> io::Result<u64> {
 }
 
 fn stage(pin: Pin, work: &Path) -> io::Result<(PathBuf, u64)> {
-    let archive = work.join(format!("{}.zip", pin.name));
-    let url = download_url(pin.url)?;
-    // -q must be first: do not load curl config (including proxy/header/output flags).
-    let status = trusted_command("curl", work)?
-        .args([
-            "-q",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--tlsv1.2",
-            "--globoff",
-            "--max-redirs",
-            "10",
-            "-fsSL",
-            "-o",
-        ])
-        .arg(&archive)
-        .arg("--")
-        .arg(url)
-        .status()?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "Download failed for {}",
-            pin.name
-        )));
-    }
-    let downloaded = verify(&archive, pin)?;
+    stage_asset(
+        pin,
+        work,
+        &download_url(pin.url)?,
+        pin.sha256,
+        false,
+        pin.version,
+    )
+}
+
+fn stage_asset(
+    pin: Pin,
+    work: &Path,
+    url: &str,
+    digest: &str,
+    local: bool,
+    version: &str,
+) -> io::Result<(PathBuf, u64)> {
+    let archive = work.join(format!("{}.archive", pin.name));
+    download(url, &archive, local, "536870912")?;
+    let downloaded = verify(&archive, pin.name, digest)?;
     let payload = work.join(pin.name);
     make_directory(&payload)?;
     if pin.executable.starts_with("mpv.app/") {
@@ -414,26 +702,23 @@ fn stage(pin: Pin, work: &Path) -> io::Result<(PathBuf, u64)> {
     let size = tree_size(&payload, true)?;
     println!(
         "Verified {} {} ({} download bytes)",
-        pin.name, pin.version, downloaded
+        pin.name, version, downloaded
     );
     Ok((payload, size))
 }
 
-fn old_versions(root: &Path, pin: Pin) -> io::Result<()> {
+fn old_versions(root: &Path, pin: Pin, installed: &str) -> io::Result<()> {
     for entry in fs::read_dir(root.join(pin.name))? {
         let entry = entry?;
         let filename = entry.file_name();
-        let Some(version) = filename
-            .to_str()
-            .map(|name| name.strip_prefix('v').unwrap_or(name))
-        else {
+        let Some(text) = filename.to_str() else {
             continue;
         };
-        if filename != pin.version
-            && version.split('.').count() == 3
-            && version
-                .split('.')
-                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        let dated = pin.name == "yt-dlp";
+        let number = version(text.strip_prefix('v').unwrap_or(text), dated);
+        if text != installed
+            && number.is_some()
+            && (!dated || number < version(installed, true))
             && directory(&entry.path()).is_ok()
         {
             fs::remove_dir_all(entry.path())?;
@@ -442,25 +727,27 @@ fn old_versions(root: &Path, pin: Pin) -> io::Result<()> {
     Ok(())
 }
 
-pub fn setup() -> io::Result<()> {
-    let pins = pins();
-    if pins.is_empty() {
-        println!("No private playback tools for this platform; use system packages on PATH.");
-        return Ok(());
-    }
-    if !has_pin("mpv") {
-        println!("Private mpv requires macOS 15 or newer; use system mpv on PATH.");
-    }
+fn setup_root() -> io::Result<PathBuf> {
     let base = data_home().ok_or_else(|| io::Error::other("No absolute user data directory"))?;
-    fs::create_dir_all(&base)?;
+    let mut directories = fs::DirBuilder::new();
+    directories.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directories.mode(0o755);
+    }
+    directories.create(&base)?;
     let base = base.canonicalize()?;
     directory(&base)?;
     let app = base.join("groovy-cli");
     make_directory(&app)?;
     let root = app.join("tools");
     make_directory(&root)?;
-    // Serialize setup runs, including rollback and old-version removal. The OS
-    // releases this lock if the process dies; never unlink the lock file.
+    Ok(root)
+}
+
+pub(crate) fn lock_file(path: &Path) -> io::Result<File> {
+    // The OS releases this lock on exit, including an unclean exit.
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -476,20 +763,51 @@ pub fn setup() -> io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let lock = options.open(root.join(".setup.lock"))?;
+    let lock = options.open(path)?;
     let metadata = lock.metadata()?;
     if !metadata.is_file() || is_reparse(&metadata) {
-        return Err(io::Error::other("Invalid setup lock file"));
+        return Err(io::Error::other(format!("Invalid lock file: {path:?}")));
     }
     lock.lock()?;
+    Ok(lock)
+}
+
+fn setup_lock(root: &Path) -> io::Result<File> {
+    lock_file(&root.join(".setup.lock"))
+}
+
+pub(crate) fn private_work(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
     let mut temp = tempfile::Builder::new();
-    temp.prefix(".setup-");
+    temp.prefix(prefix);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         temp.permissions(fs::Permissions::from_mode(0o700));
     }
-    let work = temp.tempdir_in(&root)?;
+    temp.tempdir_in(parent)
+}
+
+pub fn setup() -> io::Result<()> {
+    let pins = pins();
+    if pins.is_empty() {
+        println!("No private playback tools for this platform; use system packages on PATH.");
+        return Ok(());
+    }
+    if !has_pin("mpv") {
+        println!("Private mpv requires macOS 15 or newer; use system mpv on PATH.");
+    }
+    let root = setup_root()?;
+    let _lock = setup_lock(&root)?;
+    let mode = env::var_os(UPDATE_SETUP_ENV);
+    if mode.as_deref().is_some_and(|mode| mode == "prune") {
+        for &pin in pins {
+            if let Some((version, _)) = selected(&root, pin) {
+                old_versions(&root, pin, &version)?;
+            }
+        }
+        return Ok(());
+    }
+    let work = private_work(&root, ".setup-")?;
     let mut ready = Vec::new();
     for &pin in pins {
         if pin.name == "deno"
@@ -504,9 +822,10 @@ pub fn setup() -> io::Result<()> {
         }
         let parent = root.join(pin.name);
         let dest = parent.join(pin.version);
-        if installed(&root, pin).is_some() {
+        if let Some((version, _)) = selected(&root, pin) {
+            let dest = parent.join(&version);
             let size = tree_size(&dest, false)?;
-            ready.push((pin, dest, size, None));
+            ready.push((pin, version, dest, size, None));
         } else {
             // Reject existing unexpected nodes instead of following or replacing them.
             match fs::symlink_metadata(&dest) {
@@ -525,12 +844,12 @@ pub fn setup() -> io::Result<()> {
                 Err(error) => return Err(error),
             }
             let (payload, size) = stage(pin, work.path())?;
-            ready.push((pin, dest, size, Some(payload)));
+            ready.push((pin, pin.version.to_owned(), dest, size, Some(payload)));
         }
     }
     // Finish all downloads and validation before publishing any executable.
     let mut published = Vec::new();
-    for (pin, dest, _, payload) in &ready {
+    for (pin, _, dest, _, payload) in &ready {
         if let Some(payload) = payload {
             let result =
                 make_directory(&root.join(pin.name)).and_then(|()| fs::rename(payload, dest));
@@ -545,18 +864,175 @@ pub fn setup() -> io::Result<()> {
             published.push(dest);
         }
     }
-    for (pin, _, size, _) in ready {
-        println!("{} {}: {} installed bytes", pin.name, pin.version, size);
-        if let Err(error) = old_versions(&root, pin) {
+    let mut ytdlp = None;
+    for (pin, version, dest, size, _) in ready {
+        println!("{} {}: {} installed bytes", pin.name, version, size);
+        if !mode.as_deref().is_some_and(|mode| mode == "keep")
+            && let Err(error) = old_versions(&root, pin, &version)
+        {
             eprintln!("Could not remove old {} versions: {error}", pin.name);
         }
+        if pin.name == "yt-dlp" {
+            ytdlp = Some(dest.join(pin.executable));
+        }
+    }
+    if let Some(path) = ytdlp
+        && let Err(error) = crate::commands::tool_version(&path, YTDLP_VERSION_TIMEOUT)
+    {
+        eprintln!("Warning: could not warm up private yt-dlp: {error}");
     }
     Ok(())
+}
+
+pub(crate) fn refresh_ytdlp(prune_older: bool) -> io::Result<()> {
+    let Some(&pin) = pins().iter().find(|pin| pin.name == "yt-dlp") else {
+        return Ok(());
+    };
+    let root = setup_root()?;
+    let _lock = setup_lock(&root)?;
+    let work = private_work(&root, ".setup-")?;
+    let release = Release::latest("yt-dlp/yt-dlp", true, work.path())?;
+    let active = if let Some((current, _)) = selected(&root, pin)
+        && version(release.number(), true) <= version(&current, true)
+    {
+        println!("Private yt-dlp is up to date");
+        current
+    } else {
+        let asset = pin.url.rsplit('/').next().unwrap();
+        let (payload, _) = release.stage(asset, "SHA2-256SUMS", pin, work.path())?;
+        let parent = root.join(pin.name);
+        make_directory(&parent)?;
+        let dest = parent.join(release.number());
+        match fs::symlink_metadata(&dest) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(payload, dest)?,
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "Refusing to replace {}",
+                    dest.display()
+                )));
+            }
+        }
+        release.number().to_owned()
+    };
+    if prune_older && let Err(error) = old_versions(&root, pin, &active) {
+        eprintln!("Warning: could not prune old private yt-dlp: {error}");
+    }
+    Ok(())
+}
+
+struct ToolRemoval {
+    parent: PathBuf,
+    guard: PathGuard,
+    versions: Vec<PathBuf>,
+}
+
+pub(crate) struct ToolsRemoval {
+    root: PathBuf,
+    _base: PathGuard,
+    pinned: PathGuard,
+    lock: File,
+    tools: Vec<ToolRemoval>,
+}
+
+pub(crate) fn plan_tools_removal(root: &Path) -> io::Result<Option<ToolsRemoval>> {
+    let base = match guard_path(root, false) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let pinned = guard_path(root, true)?;
+    directory(root)?;
+    directory(root.parent().unwrap())?;
+    let lock = setup_lock(root)?;
+    let mut tools = Vec::new();
+    for name in ["mpv", "yt-dlp", "deno"] {
+        let parent = root.join(name);
+        let guard = match guard_path(&parent, true) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        directory(&parent)?;
+        let executables: &[&str] = match name {
+            "mpv" => &["mpv.exe", "mpv.app/Contents/MacOS/mpv"],
+            "yt-dlp" => &["yt-dlp.exe", "yt-dlp_macos"],
+            _ => &["deno.exe", "deno"],
+        };
+        let mut versions = Vec::new();
+        for entry in fs::read_dir(&parent)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !name
+                .to_str()
+                .is_some_and(|text| version(text.strip_prefix('v').unwrap_or(text), true).is_some())
+            {
+                continue;
+            }
+            let path = entry.path();
+            // Unknown directories, even if version-shaped, do not belong to us.
+            if directory(&path).is_ok()
+                && executables.iter().any(|exe| {
+                    let exe = path.join(exe);
+                    guard_path(&exe, false).is_ok() && executable(&exe)
+                })
+            {
+                versions.push(path);
+            }
+        }
+        tools.push(ToolRemoval {
+            parent,
+            guard,
+            versions,
+        });
+    }
+    Ok(Some(ToolsRemoval {
+        root: root.to_owned(),
+        _base: base,
+        pinned,
+        lock,
+        tools,
+    }))
+}
+
+impl ToolsRemoval {
+    pub(crate) fn remove(self) -> io::Result<()> {
+        for tool in self.tools {
+            for version in tool.versions {
+                // remove_dir_all does not follow links, including nested links.
+                fs::remove_dir_all(version)?;
+            }
+            tool.guard.release();
+            remove_empty(&tool.parent)?;
+        }
+        drop(self.lock);
+        fs::remove_file(self.root.join(".setup.lock"))?;
+        self.pinned.release();
+        remove_empty(&self.root)
+    }
+}
+
+fn remove_empty(path: &Path) -> io::Result<()> {
+    match fs::remove_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        result => result,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn path_guard_blocks_directory_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        let from = temp.path().join("from");
+        let to = temp.path().join("to");
+        fs::create_dir(&from).unwrap();
+        let guard = guard_path(&from, true).unwrap();
+        assert!(fs::rename(&from, &to).is_err());
+        guard.release();
+        fs::rename(&from, &to).unwrap();
+    }
 
     #[test]
     fn rejects_unsafe_member_names() {
@@ -603,11 +1079,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("asset.zip");
         fs::write(&archive, b"abc").unwrap();
-        assert!(verify(&archive, MAC_ARM[0]).is_err());
+        assert!(verify(&archive, MAC_ARM[0].name, MAC_ARM[0].sha256).is_err());
         let matching = Pin {
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             ..MAC_ARM[0]
         };
-        assert_eq!(verify(&archive, matching).unwrap(), 3);
+        assert_eq!(verify(&archive, matching.name, matching.sha256).unwrap(), 3);
     }
 }

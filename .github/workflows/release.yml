@@ -36,10 +36,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Cross-built: hosted arm64 Macs were not picking up jobs, so no tests here.
           - target: aarch64-apple-darwin
-            runner: macos-15-intel
-            cross: true
+            runner: macos-15
           - target: x86_64-apple-darwin
             runner: macos-15-intel
           # Oldest supported Ubuntu images, to keep the required glibc low.
@@ -65,17 +63,36 @@ jobs:
           rustup target add "${{ matrix.target }}"
 
       - name: Test
-        if: ${{ !matrix.cross }}
         run: cargo test --locked --target "${{ matrix.target }}"
 
-      - name: Build and package
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Build release binary
+        if: runner.os != 'Linux' || startsWith(github.ref, 'refs/tags/v')
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
             # No separate Visual C++ runtime needed on the user's machine.
             export RUSTFLAGS='-C target-feature=+crt-static'
           fi
           cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Smoke-test private playback tools
+        if: runner.os == 'macOS' || runner.os == 'Windows'
+        run: |
+          set -e
+          smoke=$(mktemp -d)
+          trap 'rm -rf -- "$smoke"' EXIT
+          binary="target/${{ matrix.target }}/release/$NAME"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            binary+=.exe
+            export LOCALAPPDATA="$(cygpath -w "$smoke")"
+          fi
+          export HOME="$smoke" XDG_DATA_HOME="$smoke/data" XDG_CONFIG_HOME="$smoke/config"
+          export PATH=/usr/bin:/bin GROOVY_CLI_SYSTEM_TOOLS=0
+          "$binary" setup
+          "$binary" doctor
+
+      - name: Package release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
           mkdir package dist
           cp LICENSE README.md package/
           asset="$NAME-${{ matrix.target }}"

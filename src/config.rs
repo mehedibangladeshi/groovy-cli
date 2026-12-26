@@ -52,6 +52,10 @@ pub fn dir() -> Option<PathBuf> {
     plain_dir_or_missing(&path).then_some(path)
 }
 
+pub(crate) fn uninstall_dir() -> io::Result<Option<PathBuf>> {
+    crate::tools::uninstall_path(base(), NEW)
+}
+
 pub fn migrate() {
     // Resolve only the base so migration can pin the target, even on Windows
     // where its child operations take paths. App directories are still no-follow.

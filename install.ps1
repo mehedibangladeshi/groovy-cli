@@ -74,6 +74,14 @@ function Install-Release {
             throw "Cannot write $destination (close $Name if it is running): $_"
         }
         Write-Host "Installed $destination"
+        if ($env:INSTALL_BIN_DIR) {
+            $marker = Join-Path $binDir ".$Name-standalone"
+            if (-not (Test-Path -LiteralPath $marker)) {
+                $bytes = [Text.Encoding]::ASCII.GetBytes("groovy-cli standalone v1`n")
+                $file = [IO.File]::Open($marker, [IO.FileMode]::CreateNew)
+                try { $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose() }
+            }
+        }
         try {
             $dir = Get-Item -LiteralPath $legacyDir -Force -ErrorAction SilentlyContinue
             if ($dir -and $dir.PSIsContainer -and -not ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {

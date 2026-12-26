@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod commands;
 mod config;
 mod history;
 mod install;
@@ -485,7 +486,7 @@ impl Status {
     }
 }
 
-const USAGE: &str = "Usage: groovy-cli [--color | --no-color] [--minimal] [--system-tools] [-h | --help]\n       groovy-cli setup\n";
+const USAGE: &str = "Usage: groovy-cli [--color | --no-color] [--minimal] [--system-tools] [[--] <link|file|m3u>]\n       groovy-cli [-h | --help | -v | --version]\n       groovy-cli setup | doctor | update [--check] | uninstall\n";
 
 const HELP: &str = "
 Options:
@@ -494,7 +495,15 @@ Options:
   --minimal     minimal mode for this run (or GROOVY_CLI_MINIMAL=1)
   --system-tools  use tools on PATH only (or GROOVY_CLI_SYSTEM_TOOLS=1)
   -h, --help    show this help
+  -v, --version show the app version
+  --            play a file whose name would be parsed as a command or option
+
+Commands:
   setup         install pinned playback tools where available
+  doctor        report playback tool locations and versions
+  update        update the standalone app and private playback tools
+  update --check  check for an app update without installing it
+  uninstall     remove the standalone app and private tools after confirmation
 
 Keys:
   l        open a file or link
@@ -510,27 +519,18 @@ Keys:
 ";
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1).peekable();
-    if args.peek().is_some_and(|arg| arg == "setup") {
-        args.next();
-        if args.next().is_some() {
-            diagnostic(format_args!("{USAGE}"));
-            return ExitCode::FAILURE;
-        }
-        return match tools::setup() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("Setup failed: {error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
+    let usage = || {
+        diagnostic(format_args!("{USAGE}"));
+        ExitCode::FAILURE
+    };
+    let mut args = std::env::args_os().skip(1);
     // NO_COLOR (https://no-color.org) sets the default; the flags override it.
     let mut color = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
     let mut minimal = std::env::var_os("GROOVY_CLI_MINIMAL").is_some_and(|value| value == "1");
     let mut system_tools =
         std::env::var_os("GROOVY_CLI_SYSTEM_TOOLS").is_some_and(|value| value == "1");
-    for arg in args {
+    let mut source = None;
+    while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--system-tools") => system_tools = true,
             Some("--color") => color = true,
@@ -542,13 +542,54 @@ fn main() -> ExitCode {
                 let _ = write!(io::stdout(), "Groovy CLI\n{description}\n\n{USAGE}{HELP}");
                 return ExitCode::SUCCESS;
             }
+            Some("-v" | "--version") => {
+                if args.next().is_some() {
+                    return usage();
+                }
+                let _ = writeln!(io::stdout(), "groovy-cli {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            Some(command @ ("setup" | "doctor" | "update" | "uninstall")) => {
+                let check = match args.next() {
+                    None => false,
+                    Some(flag) if command == "update" && flag == "--check" => true,
+                    _ => return usage(),
+                };
+                if args.next().is_some() {
+                    return usage();
+                }
+                let result = match command {
+                    "doctor" => return ExitCode::from(u8::from(!commands::doctor(system_tools))),
+                    "setup" => tools::setup(),
+                    "update" => commands::update(check, system_tools),
+                    _ => commands::uninstall(),
+                };
+                return match result {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("{command} failed: {error}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            Some("--") => {
+                let Some(arg) = args.next() else {
+                    return usage();
+                };
+                source = Some(arg);
+                break;
+            }
+            Some(value) if value.starts_with('-') => return usage(),
             _ => {
-                diagnostic(format_args!("{USAGE}"));
-                return ExitCode::FAILURE;
+                source = Some(arg);
+                break;
             }
         }
     }
-    match run(color, minimal, system_tools) {
+    if args.next().is_some() {
+        return usage();
+    }
+    match run(color, minimal, system_tools, source) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             diagnostic(format_args!("Error: {error}\n"));
@@ -631,7 +672,12 @@ fn drain_input(held: &mut Vec<char>) -> io::Result<bool> {
     Ok(typed)
 }
 
-fn run(color: bool, minimal_override: bool, system_tools: bool) -> io::Result<()> {
+fn run(
+    color: bool,
+    minimal_override: bool,
+    system_tools: bool,
+    source: Option<std::ffi::OsString>,
+) -> io::Result<()> {
     // Declared first so it outlives the terminal guard; released for installers.
     let mut stdout = Some(platform::nonblocking_stdout()?);
     config::migrate();
@@ -671,6 +717,16 @@ fn run(color: bool, minimal_override: bool, system_tools: bool) -> io::Result<()
     let mut input_error: Option<String> = None;
     let mut last_input: Option<String> = None;
     let mut preflight: Option<(Check, Instant)> = None;
+    let mut intro = source.is_none();
+    if let Some(source) = source {
+        match source.into_string() {
+            Ok(text) => {
+                last_input = Some(text.clone());
+                start_check(text, &mut preflight, &mut input_error);
+            }
+            Err(_) => input_error = Some("Check the local file path".into()),
+        }
+    }
     // The Recent screen while it is open.
     let mut recent: Option<view::Recent> = None;
     let mut status = Status {
@@ -687,8 +743,6 @@ fn run(color: bool, minimal_override: bool, system_tools: bool) -> io::Result<()
     // The last minimal mode toggle could not be saved.
     let mut unsaved = false;
     let started = Instant::now();
-    // The startup animation; any key ends it.
-    let mut intro = true;
     let animation = view::intro::pick();
     let mut beat = Duration::ZERO;
     while !platform::shutdown_requested() && !platform::terminal_gone() {

@@ -58,7 +58,7 @@ main() {
     tar -xzf "$tmp/$asset" -C "$tmp/unpacked" "$NAME" || die "archive does not contain $NAME"
     [ -f "$tmp/unpacked/$NAME" ] && [ ! -L "$tmp/unpacked/$NAME" ] || die "$NAME in the archive is not a regular file"
 
-    mkdir -p "$bin_dir" || die "cannot create $bin_dir"
+    (umask 022; mkdir -p "$bin_dir") || die "cannot create $bin_dir"
     [ ! -d "$bin_dir/$NAME" ] || die "$bin_dir/$NAME is a directory"
     # Stage next to the destination so the final rename is atomic.
     staged=$(mktemp "$bin_dir/.$NAME.XXXXXX") || die "cannot write to $bin_dir"
@@ -67,6 +67,15 @@ main() {
     mv -f "$staged" "$bin_dir/$NAME"
     staged=''
     say "Installed $bin_dir/$NAME"
+
+    if [ -n "${INSTALL_BIN_DIR:-}" ]; then
+        marker="$bin_dir/.$NAME-standalone"
+        [ ! -d "$marker" ] || die "cannot write standalone marker: $marker"
+        staged=$(mktemp "$bin_dir/.$NAME.XXXXXX") || die "cannot stage standalone marker"
+        printf '%s\n' 'groovy-cli standalone v1' > "$staged"
+        mv -f "$staged" "$marker"
+        staged=''
+    fi
 
     legacy="$bin_dir/groovy-play"
     if [ ! -L "${bin_dir%/}" ] && [ -f "$legacy" ] && [ ! -L "$legacy" ]; then

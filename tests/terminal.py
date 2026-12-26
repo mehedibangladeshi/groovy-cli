@@ -1,5 +1,9 @@
 import fcntl
+import hashlib
+import http.server
+import io
 import json
+import platform
 import os
 import pty
 import re
@@ -8,10 +12,13 @@ import signal
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import termios
 import time
 import unittest
+import zipfile
 from pathlib import Path
 
 CLI = sys.argv.pop(1)
@@ -1423,6 +1430,321 @@ class Terminal(unittest.TestCase):
             self.send(f'l{path}\r')
             self.expect('Check the local file path')
         self.quit()
+
+    def test_cli_source_uses_playback_preflight(self):
+        (self.root / 'update').write_bytes(MP3_HEADER)
+        self.fake()
+        self.launch(args=('--minimal', '--', 'update'), ready='Playing')
+        self.quit()
+
+    def test_cli_source_shows_preflight_error(self):
+        self.launch(args=('--minimal', 'missing.m3u'), ready='readable local file')
+        self.quit()
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires private tool pins')
+    def test_ytdlp_path_list_separator_is_rejected(self):
+        self.fake()
+        data = self.root / 'colon:directory'
+        self.home_env['XDG_DATA_HOME'] = str(data)
+        private = data / 'groovy-cli/tools/yt-dlp/2099.01.01/yt-dlp_macos'
+        private.parent.mkdir(parents=True)
+        private.touch(mode=0o700)
+        self.launch(args=('--minimal', LINK), ready='Cannot start mpv')
+        self.quit()
+        self.assertFalse((self.root / 'pid').exists())
+
+    def test_cli_source_offers_the_missing_tool(self):
+        self.launch(args=('--minimal', LINK), ready='Install mpv and yt-dlp')
+        self.quit()
+
+    def command(self, *args, cli=CLI, **env):
+        return subprocess.run([str(cli), *args], cwd=self.root, input=b'y\ny\n',
+                              capture_output=True, timeout=15,
+                              env=dict(os.environ, PATH=str(self.root), **(self.home_env | env)))
+
+    def test_version_and_doctor(self):
+        for flag in ('-v', '--version'):
+            done = self.command(flag)
+            self.assertEqual((done.returncode, done.stdout), (0, b'groovy-cli 0.3.0\n'))
+        missing = self.command('doctor')
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn(b'mpv: missing', missing.stdout)
+        self.tool('mpv', 'print("mpv fixture")')
+        self.tool('yt-dlp', 'print("extractor fixture")')
+        self.tool('deno', 'import time; time.sleep(60)')
+        ready = self.command('doctor')
+        self.assertEqual(ready.returncode, 0, ready.stderr)
+        for text in (b'groovy-cli 0.3.0', b'mpv fixture', b'extractor fixture', b'system', b'timed out'):
+            self.assertIn(text, ready.stdout)
+
+    def standalone(self):
+        binary = Path(self.home_env['HOME']).resolve() / '.local/bin/groovy-cli'
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(Path(CLI).read_bytes())
+        binary.chmod(0o700)
+        return binary
+
+    def test_uninstall_never_consumes_a_pipe_confirmation(self):
+        binary = self.standalone()
+        done = self.command('uninstall', cli=binary)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(str(binary).encode(), done.stdout)
+        self.assertTrue(binary.is_file())
+
+    def test_uninstall_explains_group_writable_install_directory(self):
+        binary = self.standalone()
+        binary.parent.chmod(0o775)
+        result = self.command('uninstall', cli=binary)
+        self.assertIn(b'chmod g-w', result.stderr)
+        self.assertTrue(binary.is_file())
+
+    def test_cargo_install_is_not_modified(self):
+        binary = self.standalone()
+        for args in [('update',), ('update', '--check'), ('uninstall',)]:
+            done = self.command(*args, cli=binary, CARGO_INSTALL_ROOT=str(binary.parent.parent))
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn(b'cargo install', done.stderr)
+        self.assertTrue(binary.is_file())
+
+    def uninstall_terminal(self, binary, clear):
+        self.cli = subprocess.Popen([str(binary), 'uninstall'], cwd=self.root,
+                                    stdin=self.slave, stdout=self.slave, stderr=self.slave,
+                                    env=dict(os.environ, PATH=str(self.root), **self.home_env))
+        self.addCleanup(self.stop, self.cli)
+        self.expect('Uninstall groovy-cli? [y/N]')
+        self.send('y\n')
+        self.expect('Also remove history and settings? [y/N]')
+        self.send(clear + '\n')
+        return self.wait_exit()
+
+    def test_uninstall_removes_only_known_files_and_keeps_settings_by_default(self):
+        binary = self.standalone()
+        base = Path(self.home_env['XDG_DATA_HOME']).resolve()
+        self.home_env['XDG_DATA_HOME'] = str(base)
+        settings = self.config / 'groovy-cli/history'
+        settings.parent.mkdir(parents=True)
+        settings.write_text('keep')
+        tools = base / 'groovy-cli/tools'
+        private = tools / 'deno/v1.2.3/deno'
+        private.parent.mkdir(parents=True)
+        private.touch(mode=0o700)
+        keep = tools / 'deno/v5.6.7/unknown'
+        keep.parent.mkdir()
+        keep.write_text('keep')
+        outside = self.root / 'outside'
+        outside.write_text('keep')
+        (private.parent / 'link').symlink_to(outside)
+        self.assertEqual(self.uninstall_terminal(binary, ''), 0, self.output)
+        self.assertFalse(binary.exists())
+        self.assertFalse(private.parent.exists())
+        for file in (settings, keep, outside):
+            self.assertEqual(file.read_text(), 'keep')
+
+    def test_uninstall_resolves_bases_but_not_app_directories(self):
+        for linked_app in (True, False):
+            with self.subTest(linked_app=linked_app):
+                binary = self.standalone()
+                data_base = self.root / 'real-data'
+                config_base = self.root / 'real-config'
+                config_base.mkdir(exist_ok=True)
+                history = config_base / 'groovy-cli/history'
+                private = data_base / 'groovy-cli/tools/deno/v1.2.3/deno'
+                if linked_app:
+                    private.parent.mkdir(parents=True)
+                    private.touch(mode=0o700)
+                    Path(self.home_env['XDG_DATA_HOME']).symlink_to(data_base)
+                    self.config.symlink_to(config_base)
+                    (config_base / 'groovy-cli').symlink_to(self.root)
+                    self.assertNotEqual(self.uninstall_terminal(binary, 'y'), 0)
+                    self.assertTrue(binary.is_file())
+                    self.assertTrue(private.is_file())
+                    binary.unlink()
+                    (config_base / 'groovy-cli').unlink()
+                else:
+                    history.parent.mkdir()
+                    history.write_text('fixture')
+                    self.assertEqual(self.uninstall_terminal(binary, 'y'), 0, self.output)
+                    self.assertFalse(private.exists())
+                    self.assertFalse(history.exists())
+                    self.assertTrue(self.config.is_symlink())
+                    self.assertTrue(Path(self.home_env['XDG_DATA_HOME']).is_symlink())
+
+    def test_uninstall_refuses_linked_tools_directory(self):
+        binary = self.standalone()
+        base = Path(self.home_env['XDG_DATA_HOME']).resolve()
+        self.home_env['XDG_DATA_HOME'] = str(base)
+        app = base / 'groovy-cli'
+        app.mkdir(parents=True)
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (app / 'tools').symlink_to(outside)
+        self.assertNotEqual(self.uninstall_terminal(binary, ''), 0)
+        self.assertTrue(binary.is_file())
+        self.assertTrue(outside.is_dir())
+        self.assertTrue((app / 'tools').is_symlink())
+
+    def test_update_uses_tagged_verified_archive_and_rolls_back(self):
+        binary = self.standalone()
+        self.home_env['HOME'] = str(Path(self.home_env['HOME']).resolve())
+        arch = {'arm64': 'aarch64', 'aarch64': 'aarch64', 'x86_64': 'x86_64'}[platform.machine()]
+        target = 'apple-darwin' if sys.platform == 'darwin' else 'unknown-linux-gnu'
+        asset = f'groovy-cli-{arch}-{target}.tar.gz'
+        repo = '/mehedibangladeshi/groovy-cli/releases'
+        routes = {}
+        requests = []
+
+        class Release(http.server.BaseHTTPRequestHandler):
+            def serve_route(self):
+                requests.append(self.path)
+                status, payload = routes.get(self.path, (404, b''))
+                self.send_response(status)
+                if status == 302:
+                    self.send_header('Location', payload)
+                    payload = b''
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                if self.command == 'GET':
+                    self.wfile.write(payload)
+
+            do_HEAD = do_GET = serve_route
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Release)
+        self.addCleanup(server.server_close)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        base = f'http://127.0.0.1:{server.server_port}'
+        latest = repo + '/latest'
+        tag = 'v0.4.0'
+        routes[latest] = (302, base + repo + '/tag/' + tag)
+        archive = repo + '/download/' + tag + '/' + asset
+        sums = repo + '/download/' + tag + '/SHA256SUMS'
+        def update(*args, system='1'):
+            return self.command('update', *args, cli=binary, GROOVY_CLI_DEBUG_RELEASE_BASE=base,
+                                GROOVY_CLI_SYSTEM_TOOLS=system)
+
+        def payload(data, member='groovy-cli'):
+            with io.BytesIO() as dest:
+                with tarfile.open(fileobj=dest, mode='w:gz') as tar:
+                    entry = tarfile.TarInfo(member)
+                    entry.mode = 0o755
+                    entry.size = len(data)
+                    tar.addfile(entry, io.BytesIO(data))
+                buf = dest.getvalue()
+            routes[archive] = (200, buf)
+            routes[sums] = (200, f'{hashlib.sha256(buf).hexdigest()}  {asset}\n'.encode())
+
+        old = binary.read_bytes()
+        check = update('--check')
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertIn(b'0.3.0 -> 0.4.0', check.stdout)
+        self.assertEqual(requests, [latest])
+        self.assertEqual(binary.read_bytes(), old)
+        self.assertEqual(list(binary.parent.iterdir()), [binary])
+        routes[latest] = (302, base + '/other/project/releases/tag/' + tag)
+        self.assertIn(b'Invalid latest-release redirect', update('--check').stderr)
+
+        routes[latest] = (302, base + repo + '/tag/v0.2.0')
+        current = update()
+        self.assertEqual(current.returncode, 0, current.stderr)
+        self.assertIn(b'up to date', current.stdout)
+        routes[latest] = (302, base + repo + '/tag/' + tag)
+
+        good = b'#!/bin/sh\n[ "$1" = setup ] && echo "new-binary-setup:$GROOVY_CLI_UPDATE_SETUP"\n'
+        payload(good)
+        valid_sums = routes[sums]
+        routes[sums] = (200, (('0' * 64) + '  ' + asset + '\n').encode())
+        bad = update()
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn(b'Checksum mismatch', bad.stderr)
+        self.assertTrue((binary.parent / '.groovy-cli-operation.lock').is_file())
+        self.assertEqual(binary.read_bytes(), old)
+        self.assertIn(archive, requests)
+        self.assertIn(sums, requests)
+        routes[sums] = valid_sums
+
+        payload(good, '../outside')
+        self.assertNotEqual(update().returncode, 0)
+        self.assertEqual(binary.read_bytes(), old)
+        payload(b'#!/bin/sh\nexit 13\n')
+        self.assertNotEqual(update().returncode, 0)
+        self.assertEqual(binary.read_bytes(), old)
+        payload(good)
+        if sys.platform == 'darwin':
+            yt = '/yt-dlp/yt-dlp/releases'
+            version = '2099.02.03'
+            folder_asset = 'yt-dlp_macos.zip'
+            extractor = b'#!/bin/sh\n[ "$1" = --version ] && echo fixture-version\n'
+            routes[yt + '/latest'] = (302, base + yt + '/tag/' + version)
+            release_path = yt + '/download/' + version + '/'
+            with io.BytesIO() as dest:
+                with zipfile.ZipFile(dest, 'w') as archive_file:
+                    entry = zipfile.ZipInfo('yt-dlp_macos')
+                    entry.external_attr = 0o100755 << 16
+                    archive_file.writestr(entry, extractor)
+                buf = dest.getvalue()
+            routes[release_path + folder_asset] = (200, buf)
+            tools = Path(self.home_env['XDG_DATA_HOME']) / 'groovy-cli/tools'
+            for fixture in ('mpv/v0.42.0/mpv.app/Contents/MacOS/mpv', 'deno/v2.9.10/deno'):
+                executable = tools / fixture
+                executable.parent.mkdir(parents=True)
+                executable.touch(mode=0o700)
+            routes[release_path + 'SHA2-256SUMS'] = (200, f'{hashlib.sha256(buf).hexdigest()}  {folder_asset}\n'.encode())
+            routes[latest] = (302, base + repo + '/tag/v0.3.0')
+            requests.clear()
+            self.assertEqual(update('--check', system='0').returncode, 0)
+            self.assertEqual(requests, [latest])
+
+            # No installed private extractor, and upstream's latest is the pin.
+            pin = '2026.12.12'
+            pin_path = yt + '/download/' + pin + '/'
+            routes[pin_path + folder_asset] = routes[release_path + folder_asset]
+            routes[pin_path + 'SHA2-256SUMS'] = routes[release_path + 'SHA2-256SUMS']
+            routes[yt + '/latest'] = (302, base + yt + '/tag/' + pin)
+            first = update(system='0')
+            self.assertEqual(first.returncode, 0, first.stderr)
+            pinned = tools / 'yt-dlp' / pin / 'yt-dlp_macos'
+            self.assertEqual(pinned.read_bytes(), extractor)
+
+            routes[yt + '/latest'] = (302, base + yt + '/tag/' + version)
+            current = update(system='0')
+            self.assertEqual(current.returncode, 0, current.stderr)
+            self.assertEqual(binary.read_bytes(), old)
+            private = tools / 'yt-dlp' / version / 'yt-dlp_macos'
+            self.assertEqual(private.read_bytes(), extractor)
+            self.assertFalse(pinned.parent.exists())
+            previous_mpv = tools / 'mpv/v0.0.1'
+            previous_mpv.mkdir()
+            setup = self.command('setup', GROOVY_CLI_UPDATE_SETUP='keep')
+            self.assertEqual(setup.returncode, 0, setup.stderr)
+            self.assertIn(f'yt-dlp {version}'.encode(), setup.stdout)
+            self.assertNotIn(b'could not warm up', setup.stderr)
+            self.assertEqual(private.read_bytes(), extractor)
+            self.assertTrue(previous_mpv.is_dir())
+            prune = self.command('setup', GROOVY_CLI_UPDATE_SETUP='prune')
+            self.assertEqual(prune.returncode, 0, prune.stderr)
+            self.assertFalse(previous_mpv.exists())
+
+            routes[latest] = (302, base + repo + '/tag/' + tag)
+            latest_yt = '2099.03.04'
+            routes[yt + '/latest'] = (302, base + yt + '/tag/' + latest_yt)
+            routes[yt + '/download/' + latest_yt + '/' + folder_asset] = (200, buf)
+            routes[yt + '/download/' + latest_yt + '/SHA2-256SUMS'] = (200, f'{"0" * 64}  {folder_asset}\n'.encode())
+            success = update(system='0')
+            self.assertIn(b'Warning: ', success.stderr)
+            self.assertIn(b'Checksum mismatch', success.stderr)
+            self.assertEqual(private.read_bytes(), extractor)
+        else:
+            success = update()
+        self.assertEqual(success.returncode, 0, success.stderr)
+        self.assertIn(b'new-binary-setup:keep', success.stdout)
+        self.assertIn(b'new-binary-setup:prune', success.stdout)
+        self.assertLess(success.stdout.index(b'setup:keep'), success.stdout.index(b'setup:prune'))
+        self.assertEqual(binary.read_bytes(), good)
 
     def test_help_flag_needs_no_terminal_or_mpv(self):
         for flag in ('-h', '--help'):

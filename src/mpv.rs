@@ -88,9 +88,12 @@ impl Player {
         if link {
             let ytdlp = tools::resolve("yt-dlp", system_tools)
                 .ok_or_else(|| io::Error::other("yt-dlp disappeared before playback"))?;
+            // ytdl_hook splits this option into executable candidates using
+            // the platform path-list separator, not the path component separator.
+            let separator = if cfg!(windows) { ';' } else { ':' };
             let ytdlp = ytdlp
                 .to_str()
-                .filter(|path| !path.contains(';'))
+                .filter(|path| !path.contains(separator))
                 .ok_or_else(|| io::Error::other("yt-dlp path cannot be passed to mpv"))?;
             // -append takes one key/value pair; commas in paths are not list delimiters.
             command.arg(format!("--script-opts-append=ytdl_hook-ytdl_path={ytdlp}"));
