@@ -8,8 +8,8 @@ use std::{
 #[cfg_attr(windows, path = "config/windows.rs")]
 mod migration;
 
-const OLD: &str = "groovy-cli";
-const NEW: &str = "groovy-play";
+const OLD: &str = "groovy-play";
+const NEW: &str = "groovy-cli";
 const SETTINGS: [&str; 2] = ["minimal", "history"];
 
 // Relative values are ignored: they would depend on the current directory.

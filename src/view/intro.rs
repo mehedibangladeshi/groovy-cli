@@ -1,4 +1,4 @@
-//! The "GROOVY PLAYER" logo and its five startup animations. Each animation is a
+//! The "GROOVY CLI" logo and its five startup animations. Each animation is a
 //! pure function of the time passed, so a resize just draws the next frame anew.
 use super::{BARS, BOLD, CYAN, DIM, GREEN, Line, MAGENTA, PLAIN, RED, YELLOW, bar};
 use std::{
@@ -7,8 +7,8 @@ use std::{
 };
 
 const GROOVY: [&str; 2] = ["▄▀▀ █▀▄ ▄▀▄ ▄▀▄ █ █ ▀▄▀", "▀▄█ █▀▄ ▀▄▀ ▀▄▀ ▀▄▀  █ "];
-const PLAYER: [&str; 2] = ["█▀▄ █   ▄▀▄ ▀▄▀ █▀▀ █▀▄", "█▀  █▄▄ █▀█  █  ██▄ █▀▄"];
-pub const NAME: &str = "GROOVY PLAYER";
+const CLI: [&str; 2] = ["▄▀▀ █   ▀█▀", "▀▄▄ █▄▄ ▄█▄"];
+pub const NAME: &str = "GROOVY CLI";
 
 // Spectrum, Tuner, Playhead, Stereo and Scope, with their lengths in seconds.
 type Draw = fn(&mut Canvas, &[Vec<char>], f64, f64);
@@ -20,27 +20,23 @@ const ANIMATIONS: [(Draw, f64); 5] = [
     (scope, 1.45),
 ];
 
-// One 49-cell line from 60 terminal columns, stacked below that, plain text when
+// Side by side from 60 terminal columns, stacked below that, plain text when
 // tiny. `columns` is one less than the terminal's.
 pub fn wordmark(columns: usize) -> Vec<String> {
     if columns >= 59 {
-        let rows = GROOVY.iter().zip(PLAYER);
+        let rows = GROOVY.iter().zip(CLI);
         rows.map(|(a, b)| format!("{a}   {b}")).collect()
     } else if columns >= GROOVY[0].chars().count() {
-        [GROOVY, PLAYER]
-            .concat()
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        [GROOVY, CLI].concat().into_iter().map(Into::into).collect()
     } else {
         vec![NAME.into()]
     }
 }
 
-// A random animation per launch. For tests, GROOVY_PLAY_DEBUG_INTRO=1..5 picks
+// A random animation per launch. For tests, GROOVY_CLI_DEBUG_INTRO=1..5 picks
 // one and 0 turns it off.
 pub fn pick() -> Option<usize> {
-    let asked = std::env::var("GROOVY_PLAY_DEBUG_INTRO")
+    let asked = std::env::var("GROOVY_CLI_DEBUG_INTRO")
         .ok()
         .and_then(|number| number.parse::<usize>().ok())
         .filter(|&number| number <= ANIMATIONS.len());
@@ -58,7 +54,16 @@ pub fn duration(index: usize) -> Duration {
 // The frame `time` after launch, for a block logo no wider than `width`.
 pub(super) fn frame(index: usize, logo: &[String], time: Duration, width: usize) -> Vec<Line> {
     let (draw, length) = ANIMATIONS[index];
-    let logo: Vec<Vec<char>> = logo.iter().map(|row| row.chars().collect()).collect();
+    // Animations draw a rectangle, including the empty space beside stacked CLI.
+    let logo_width = logo[0].chars().count();
+    let logo: Vec<Vec<char>> = logo
+        .iter()
+        .map(|row| {
+            let mut cells: Vec<char> = row.chars().collect();
+            cells.resize(logo_width, ' ');
+            cells
+        })
+        .collect();
     // A row below the logo for a dial or line; the scope's wave needs four.
     let mut canvas = Canvas {
         width,
@@ -224,11 +229,15 @@ fn stereo(canvas: &mut Canvas, logo: &[Vec<char>], t: f64, _: f64) {
     const MEET: f64 = 0.62;
     let (width, stacked) = (logo[0].len(), logo.len() == 4);
     let size = GROOVY[0].chars().count() as isize;
-    let right = if stacked { 0 } else { width as isize - size };
+    let right = if stacked {
+        0
+    } else {
+        width as isize - CLI[0].chars().count() as isize
+    };
     let channels = [
         (GROOVY, 0, -size, 0, CYAN),
         (
-            PLAYER,
+            CLI,
             right,
             canvas.width as isize,
             usize::from(stacked) * 2,
@@ -317,6 +326,25 @@ fn scope(canvas: &mut Canvas, logo: &[Vec<char>], t: f64, seconds: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_animation_finishes_on_the_block_wordmark() {
+        for columns in [23, 59] {
+            let tail = ["▄▀▀ █   ▀█▀", "▀▄▄ █▄▄ ▄█▄"];
+            let logo = wordmark(columns);
+            assert_eq!(logo.len(), if columns == 23 { 4 } else { 2 });
+            for (row, expected) in logo[logo.len() - 2..].iter().zip(tail) {
+                assert!(row.ends_with(expected));
+            }
+            for index in 0..ANIMATIONS.len() {
+                let lines = frame(index, &logo, duration(index), columns);
+                for (line, expected) in lines.iter().zip(&logo) {
+                    let text: String = line.iter().map(|(_, text)| text.as_str()).collect();
+                    assert_eq!(text.trim_end(), expected.trim_end());
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_animation_fits_at_every_moment() {

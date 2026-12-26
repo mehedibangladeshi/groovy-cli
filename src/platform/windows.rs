@@ -623,7 +623,7 @@ impl Endpoint {
         if status < 0 {
             return Err(io::Error::other("cannot create a random pipe name"));
         }
-        let path = format!(r"\\.\pipe\groovy-play-{:032x}", u128::from_le_bytes(random));
+        let path = format!(r"\\.\pipe\groovy-cli-{:032x}", u128::from_le_bytes(random));
         Ok(Self {
             // The per-user temporary directory is private by inherited ACL.
             dir: tempfile::tempdir()?,

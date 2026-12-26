@@ -484,13 +484,13 @@ impl Status {
     }
 }
 
-const USAGE: &str = "Usage: groovy-play [--color | --no-color] [--minimal] [-h | --help]\n";
+const USAGE: &str = "Usage: groovy-cli [--color | --no-color] [--minimal] [-h | --help]\n";
 
 const HELP: &str = "
 Options:
   --color       use color, even if NO_COLOR is set
   --no-color    no color
-  --minimal     minimal mode for this run (or GROOVY_PLAY_MINIMAL=1)
+  --minimal     minimal mode for this run (or GROOVY_CLI_MINIMAL=1)
   -h, --help    show this help
 
 Keys:
@@ -509,19 +509,16 @@ Keys:
 fn main() -> ExitCode {
     // NO_COLOR (https://no-color.org) sets the default; the flags override it.
     let mut color = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
-    let mut minimal = std::env::var_os("GROOVY_PLAY_MINIMAL").is_some_and(|value| value == "1");
+    let mut minimal = std::env::var_os("GROOVY_CLI_MINIMAL").is_some_and(|value| value == "1");
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
             Some("--color") => color = true,
             Some("--no-color") => color = false,
             Some("--minimal") => minimal = true,
             Some("-h" | "--help") => {
-                // A closed pipe (`groovy-play -h | head`) is not an error.
+                // A closed pipe (`groovy-cli -h | head`) is not an error.
                 let description = env!("CARGO_PKG_DESCRIPTION");
-                let _ = write!(
-                    io::stdout(),
-                    "Groovy Player\n{description}\n\n{USAGE}{HELP}"
-                );
+                let _ = write!(io::stdout(), "Groovy CLI\n{description}\n\n{USAGE}{HELP}");
                 return ExitCode::SUCCESS;
             }
             _ => {
@@ -839,7 +836,7 @@ fn run(color: bool, minimal_override: bool) -> io::Result<()> {
             delay = delay.min(Duration::from_millis(33));
         }
         #[cfg(debug_assertions)]
-        if status.loaded && std::env::var_os("GROOVY_PLAY_DEBUG_PANIC").is_some() {
+        if status.loaded && std::env::var_os("GROOVY_CLI_DEBUG_PANIC").is_some() {
             panic!("debug panic");
         }
         if status.offer.as_ref().is_some_and(|offer| offer.confirm)

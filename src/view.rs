@@ -16,7 +16,7 @@ const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '
 const WAVE: [char; 11] = ['▂', '▄', '▆', '▄', '▂', '▁', ' ', ' ', ' ', ' ', ' '];
 const STUTTER: [&str; 4] = ["▆▃▇▅▄", "▆▃▇▅▄", "▂▆▃▇▁", "▁▃▁▂▁"];
 const WIDTH: usize = 80;
-const READY: &str = "Ready · Groovy Player";
+const READY: &str = "Ready · Groovy CLI";
 const TAGLINE: &str = "   Your CLI, Your audio.";
 const QUEUE_ROWS: usize = 7;
 

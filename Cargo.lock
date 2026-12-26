@@ -77,8 +77,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "groovy-play"
-version = "0.2.0"
+name = "groovy-cli"
+version = "0.3.0"
 dependencies = [
  "crossterm",
  "libc",

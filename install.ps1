@@ -1,7 +1,7 @@
 # Installs the latest Windows release binary for the current user. No administrator rights
 # are needed for the binary. Works in Windows PowerShell 5.1 and PowerShell 7.
 $Repo = 'mehedibangladeshi/groovy-cli'
-$Name = 'groovy-play'
+$Name = 'groovy-cli'
 
 # Overrides (environment variables):
 #   INSTALL_BASE_URL  directory holding the archives and SHA256SUMS
@@ -26,7 +26,7 @@ function Install-Release {
     if (-not $binDir) {
         if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not set; set INSTALL_BIN_DIR' }
         $binDir = Join-Path $env:LOCALAPPDATA "Programs\$Name"
-        $legacyDir = Join-Path $env:LOCALAPPDATA 'Programs\groovy-cli'
+        $legacyDir = Join-Path $env:LOCALAPPDATA 'Programs\groovy-play'
     }
 
     $arch = $env:PROCESSOR_ARCHITEW6432
@@ -77,7 +77,7 @@ function Install-Release {
         try {
             $dir = Get-Item -LiteralPath $legacyDir -Force -ErrorAction SilentlyContinue
             if ($dir -and $dir.PSIsContainer -and -not ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                $legacy = Join-Path $legacyDir 'groovy-cli.exe'
+                $legacy = Join-Path $legacyDir 'groovy-play.exe'
                 $item = Get-Item -LiteralPath $legacy -Force -ErrorAction SilentlyContinue
                 if ($item -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                     Remove-Item -LiteralPath $legacy -ErrorAction Stop

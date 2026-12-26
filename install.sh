@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the latest release binary into a user directory. No sudo for the binary.
 REPO="mehedibangladeshi/groovy-cli"
-NAME="groovy-play"
+NAME="groovy-cli"
 
 # Overrides:
 #   INSTALL_BASE_URL  directory holding the archives and SHA256SUMS
@@ -68,7 +68,7 @@ main() {
     staged=''
     say "Installed $bin_dir/$NAME"
 
-    legacy="$bin_dir/groovy-cli"
+    legacy="$bin_dir/groovy-play"
     if [ ! -L "${bin_dir%/}" ] && [ -f "$legacy" ] && [ ! -L "$legacy" ]; then
         if rm -f "$legacy" 2>/dev/null; then
             say "Removed old binary $legacy"

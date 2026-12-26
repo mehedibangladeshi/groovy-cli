@@ -24,7 +24,7 @@ load-context-menu=no
 load-positioning=no
 ";
 // Debug builds only: shortens link waits so the terminal tests stay fast.
-const DEBUG_LINK_TIMEOUT_ENV: &str = "GROOVY_PLAY_DEBUG_LINK_TIMEOUT_MS";
+const DEBUG_LINK_TIMEOUT_ENV: &str = "GROOVY_CLI_DEBUG_LINK_TIMEOUT_MS";
 
 fn debug_link_timeout() -> Option<Duration> {
     if !cfg!(debug_assertions) {
