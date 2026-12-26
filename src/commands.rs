@@ -156,7 +156,7 @@ fn refuse_cargo(parent: &Path, canonical: &Path) -> io::Result<()> {
         })
     {
         return Err(io::Error::other(
-            "Cargo installation; use `cargo install groovy-cli` to update or `cargo uninstall groovy-cli` to remove it",
+            "Cargo installation; use `cargo install --git https://github.com/mehedibangladeshi/groovy-cli --locked` to update or `cargo uninstall groovy-cli` to remove it",
         ));
     }
     Ok(())
