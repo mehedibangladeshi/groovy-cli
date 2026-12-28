@@ -2368,6 +2368,7 @@ class Terminal(unittest.TestCase):
         (self.root / 'reject').touch()
         self.load()
         self.expect('Cannot load file; check audio format')
+        self.read_for(1)  # The frames follow the message.
         text = self.output.decode('utf-8', 'ignore')
         for bars in STUTTER:
             self.assertIn(bars, text)
