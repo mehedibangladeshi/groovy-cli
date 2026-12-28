@@ -184,10 +184,102 @@ fn help_and_version_write_nothing() {
 }
 
 #[test]
-fn doctor_report_is_parsed() {
+fn doctor_report_is_private_even_in_debug_mode() {
     let root = tempfile::tempdir().unwrap();
-    let output = play(root.path(), &["--debug", "doctor", "--report"]);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("not yet implemented"));
-    let output = play(root.path(), &["doctor", "--check"]);
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("not yet implemented"));
+    let home = root.path().join("home");
+    let log = log(root.path());
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(
+        &log,
+        format!(
+            "1 2 {} https://alice:pass@example.test/private-path?token=SECRET\n",
+            home.join("private.mp3").display()
+        ),
+    )
+    .unwrap();
+    let output = cli(root.path())
+        .current_dir(root.path())
+        .args(["--debug", "--system-tools", "doctor", "--report"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1)); // Missing tools still yield a report.
+    let report = root.path().join("groovy-cli-report.txt");
+    let text = fs::read_to_string(&report).unwrap();
+    for expected in [
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        "Terminal:",
+        "mpv:",
+        "yt-dlp:",
+        "Log tail",
+        "https://example.test",
+        "private.mp3",
+    ] {
+        assert!(text.contains(expected), "{expected} not in {text}");
+    }
+    for secret in [
+        home.to_str().unwrap(),
+        "alice",
+        "pass@",
+        "private-path",
+        "SECRET",
+    ] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("groovy-cli-report.txt") && stdout.contains("before sending"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            report.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn doctor_explains_unusable_folders() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["config", "data"] {
+        fs::write(root.path().join(name), "not a directory").unwrap();
+    }
+    let output = cli(root.path())
+        .args(["--system-tools", "doctor"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&output.stdout);
+    for name in ["Config/log folder: FAIL", "Tool folder: FAIL"] {
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with(name) && line.contains("Fix:")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn doctor_report_never_clobbers() {
+    let root = tempfile::tempdir().unwrap();
+    let report = root.path().join("groovy-cli-report.txt");
+    fs::write(&report, "keep this").unwrap();
+    let run = || {
+        cli(root.path())
+            .current_dir(root.path())
+            .args(["--system-tools", "doctor", "--report"])
+            .output()
+            .unwrap()
+    };
+    assert!(String::from_utf8_lossy(&run().stderr).contains("already exists"));
+    assert_eq!(fs::read_to_string(&report).unwrap(), "keep this");
+    #[cfg(unix)]
+    {
+        fs::remove_file(&report).unwrap();
+        let target = root.path().join("target");
+        std::os::unix::fs::symlink(&target, &report).unwrap();
+        assert!(String::from_utf8_lossy(&run().stderr).contains("already exists"));
+        assert!(report.is_symlink() && !target.exists());
+    }
 }

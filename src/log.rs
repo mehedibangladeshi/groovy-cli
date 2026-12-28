@@ -49,22 +49,24 @@ pub fn path() -> Option<PathBuf> {
     Some(config::dir()?.join("log"))
 }
 
-/// The newest whole records, oldest first. They are redacted again, for the
-/// current mode: the files may have been edited, or written in debug mode.
-#[allow(dead_code)] // For `doctor --report`.
+/// The newest whole records, oldest first, redacted for sharing even in debug mode.
 pub fn tail() -> String {
-    path().map_or_else(String::new, |path| redact(&read_tail(&path)))
+    path().map_or_else(String::new, |path| redact_default(&read_tail(&path)))
 }
 
 /// Removes control characters except line feeds, and the private parts of every
 /// link and path. Pass whole messages: a link cut at its start isn't recognized.
 pub fn redact(text: &str) -> String {
+    redact_for(text, DEBUG.load(Ordering::Relaxed), cached_homes())
+}
+
+pub fn redact_default(text: &str) -> String {
+    redact_for(text, false, cached_homes())
+}
+
+fn cached_homes() -> &'static [String] {
     static HOMES: OnceLock<Vec<String>> = OnceLock::new();
-    redact_for(
-        text,
-        DEBUG.load(Ordering::Relaxed),
-        HOMES.get_or_init(homes),
-    )
+    HOMES.get_or_init(homes)
 }
 
 // Resolved paths first: they can contain the unresolved one.

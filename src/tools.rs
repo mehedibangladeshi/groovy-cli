@@ -1,5 +1,5 @@
 //! Pinned playback tools. The downloaded bytes must match a pin before tar sees them.
-use crate::platform;
+use crate::{commands, log, platform};
 use sha2::{Digest, Sha256};
 use std::{
     env,
@@ -119,15 +119,21 @@ fn pins() -> &'static [Pin] {
         ("macos", "aarch64" | "x86_64") => {
             static HAS_MPV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let has_mpv = *HAS_MPV.get_or_init(|| {
-                Command::new("/usr/bin/sw_vers")
-                    .arg("-productVersion")
-                    .env_remove("SYSTEM_VERSION_COMPAT")
-                    .output()
-                    .ok()
-                    .filter(|output| output.status.success())
-                    .and_then(|output| String::from_utf8(output.stdout).ok())
-                    .and_then(|version| version.trim().split('.').next()?.parse::<u32>().ok())
-                    .is_some_and(|major| major >= 15)
+                let major = commands::macos_version().and_then(|version| {
+                    version
+                        .split('.')
+                        .next()
+                        .unwrap_or_default()
+                        .parse::<u32>()
+                        .map_err(|_| io::Error::other(format!("invalid macOS version: {version}")))
+                });
+                match major {
+                    Ok(major) => major >= 15,
+                    Err(error) => {
+                        log::event(&format!("sw_vers failed; private mpv unavailable: {error}"));
+                        false
+                    }
+                }
             });
             let table = if cfg!(target_arch = "aarch64") {
                 &MAC_ARM
@@ -291,27 +297,48 @@ fn make_directory(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn executable(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|data| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if data.permissions().mode() & 0o100 == 0 {
-                return false;
-            }
+    check_executable(path).is_ok()
+}
+
+fn check_executable(path: &Path) -> io::Result<()> {
+    let data = fs::symlink_metadata(path)?;
+    if !data.is_file() || is_reparse(&data) {
+        return Err(io::Error::other("not a regular, unlinked file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if data.permissions().mode() & 0o100 == 0 {
+            return Err(io::Error::other("missing owner execute permission"));
         }
-        data.is_file() && !is_reparse(&data)
-    })
+    }
+    Ok(())
+}
+
+fn lookup<T>(path: &Path, result: io::Result<T>) -> Option<T> {
+    result
+        .inspect_err(|error| {
+            if error.kind() != io::ErrorKind::NotFound {
+                log::event(&format!(
+                    "Private tool lookup at {}: {error}",
+                    path.display()
+                ));
+            }
+        })
+        .ok()
 }
 
 fn installed(root: &Path, pin: Pin, version: &str) -> Option<PathBuf> {
     let path = root.join(pin.name).join(version).join(pin.executable);
-    for parent in path.parent()?.ancestors() {
-        directory(parent).ok()?;
-        if parent == root {
-            return executable(&path).then_some(path);
-        }
+    let parents: Vec<_> = path
+        .parent()?
+        .ancestors()
+        .take_while(|parent| parent.starts_with(root))
+        .collect();
+    for parent in parents.into_iter().rev() {
+        lookup(parent, directory(parent))?;
     }
-    None
+    lookup(&path, check_executable(&path)).map(|()| path)
 }
 
 // GitHub app tags are stable semver; yt-dlp uses dates and sometimes a
@@ -340,17 +367,15 @@ fn selected(root: &Path, pin: Pin) -> Option<(String, PathBuf)> {
         return pinned;
     }
     let parent = root.join(pin.name);
-    if directory(root).is_err() || directory(&parent).is_err() {
+    if lookup(root, directory(root)).is_none() || lookup(&parent, directory(&parent)).is_none() {
         return pinned;
     }
     let minimum = version(pin.version, true)?;
-    fs::read_dir(parent)
-        .ok()
+    lookup(&parent, fs::read_dir(&parent))
         .into_iter()
         .flatten()
-        .flatten()
         .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
+            let name = lookup(&parent, entry)?.file_name().into_string().ok()?;
             let number = version(&name, true)?;
             (number > minimum).then_some(())?;
             Some((number, installed(root, pin, &name)?, name))
@@ -366,10 +391,11 @@ pub fn has_pin(name: &str) -> bool {
 
 pub fn private(name: &str) -> Option<PathBuf> {
     let &pin = pins().iter().find(|pin| pin.name == name)?;
-    let base = data_home()?.canonicalize().ok()?;
-    directory(&base).ok()?;
+    let base = data_home()?;
+    let base = lookup(&base, base.canonicalize())?;
+    lookup(&base, directory(&base))?;
     let app = base.join("groovy-cli");
-    directory(&app).ok()?;
+    lookup(&app, directory(&app))?;
     selected(&app.join("tools"), pin).map(|(_, path)| path)
 }
 
@@ -727,7 +753,7 @@ fn old_versions(root: &Path, pin: Pin, installed: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn setup_root() -> io::Result<PathBuf> {
+pub(crate) fn setup_root() -> io::Result<PathBuf> {
     let base = data_home().ok_or_else(|| io::Error::other("No absolute user data directory"))?;
     let mut directories = fs::DirBuilder::new();
     directories.recursive(true);
@@ -877,9 +903,11 @@ pub fn setup() -> io::Result<()> {
         }
     }
     if let Some(path) = ytdlp
-        && let Err(error) = crate::commands::tool_version(&path, YTDLP_VERSION_TIMEOUT)
+        && let Err(error) = commands::tool_version(&path, YTDLP_VERSION_TIMEOUT)
     {
-        eprintln!("Warning: could not warm up private yt-dlp: {error}");
+        let message = format!("Warning: could not warm up private yt-dlp: {error}");
+        log::event(&message);
+        eprintln!("{}", log::redact_default(&message));
     }
     Ok(())
 }

@@ -1595,13 +1595,14 @@ class Terminal(unittest.TestCase):
             self.assertEqual((done.returncode, done.stdout), (0, b'groovy-cli 0.3.0\n'))
         missing = self.command('doctor')
         self.assertEqual(missing.returncode, 1)
-        self.assertIn(b'mpv: missing', missing.stdout)
-        self.tool('mpv', 'print("mpv fixture")')
+        self.assertIn(b'mpv: FAIL: missing', missing.stdout)
+        self.fake()
         self.tool('yt-dlp', 'print("extractor fixture")')
         self.tool('deno', 'import time; time.sleep(60)')
         ready = self.command('doctor')
         self.assertEqual(ready.returncode, 0, ready.stderr)
-        for text in (b'groovy-cli 0.3.0', b'mpv fixture', b'extractor fixture', b'system', b'timed out'):
+        for text in (b'groovy-cli 0.3.0', b'mpv fixture', b'extractor fixture', b'system',
+                     b'timed out', b'mpv IPC: OK', b'Audio output: OK (fixture-audio)'):
             self.assertIn(text, ready.stdout)
 
     def standalone(self):

@@ -8,6 +8,10 @@ import subprocess
 import time
 from pathlib import Path
 
+if sys.argv[1:] == ['--version']:
+    print('mpv fixture')
+    sys.exit(0)
+
 # Keep the fake alive when the controlling terminal hangs up; the CLI owns cleanup.
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
 info = os.fstat(0)
@@ -175,6 +179,9 @@ for line in requests():
         observed.add(cmd[2])
     elif cmd == ['get_property', 'playlist']:
         emit(request_id=request['request_id'], error='success', data=[{'id': i} for i in ids])
+    elif cmd in (['get_property', 'mpv-version'], ['get_property', 'current-ao']):
+        data = 'mpv fixture' if cmd[1] == 'mpv-version' else 'fixture-audio'
+        emit(request_id=request['request_id'], error='success', data=data)
     elif cmd[0] in ('playlist-shuffle', 'playlist-unshuffle'):
         current = ids[position]
         entries = sorted(zip(ids, queue), reverse=cmd[0] == 'playlist-shuffle')

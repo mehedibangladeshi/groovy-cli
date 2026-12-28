@@ -1,10 +1,12 @@
 //! Health checks and standalone installation lifecycle.
-use crate::{config, platform, tools};
+use crate::{config, log, platform, tools};
+use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{self, IsTerminal, Read, Seek, Write},
+    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -26,79 +28,508 @@ fn locate(name: &str, system: bool) -> Option<(PathBuf, &'static str)> {
         .or_else(|| platform::find_tool(name).map(|path| (path, "system")))
 }
 
-pub(crate) fn tool_version(path: &Path, timeout: Duration) -> io::Result<String> {
-    // Use a file, not a pipe that a grandchild could hold open indefinitely.
-    let mut output = tempfile::tempfile()?;
-    let mut child = Command::new(path)
-        .arg("--version")
-        .current_dir(path.parent().unwrap())
-        .env("NoDefaultCurrentDirectoryInExePath", "1")
-        .stdin(Stdio::null())
-        .stdout(output.try_clone()?)
-        .stderr(Stdio::null())
-        .spawn()?;
-    let end = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(20)),
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(result
-                    .err()
-                    .unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "timed out")));
-            }
+const SHORT_PROBE: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(20);
+const PROBE_BYTES: u64 = 4096;
+
+fn capture() -> io::Result<(io::PipeWriter, mpsc::Receiver<String>)> {
+    let (reader, writer) = io::pipe()?;
+    let (send, receive) = mpsc::channel();
+    thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = reader.take(PROBE_BYTES + 1).read_to_end(&mut bytes);
+        if bytes.len() as u64 > PROBE_BYTES {
+            // Do not print a cut-off line (which may include a partial secret).
+            bytes.truncate(
+                bytes[..PROBE_BYTES as usize]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .unwrap_or(0),
+            );
         }
-    };
-    if !status.success() {
-        return Err(io::Error::other(status.to_string()));
+        let _ = send.send(String::from_utf8_lossy(&bytes).trim().to_owned());
+    })?;
+    Ok((writer, receive))
+}
+
+fn captured(output: mpsc::Receiver<String>) -> String {
+    output
+        .recv_timeout(Duration::from_millis(100))
+        .unwrap_or_default()
+}
+
+fn with_output(error: io::Error, output: &str) -> io::Error {
+    if output.is_empty() {
+        error
+    } else {
+        io::Error::new(error.kind(), format!("{error}: {output}"))
     }
-    output.rewind()?;
-    let mut bytes = Vec::new();
-    output.take(4096).read_to_end(&mut bytes)?;
-    let version: String = String::from_utf8_lossy(&bytes)
+}
+
+fn probe_text(mut command: Command, timeout: Duration) -> io::Result<String> {
+    let (stdout, out) = capture()?;
+    let (stderr, err) = capture()?;
+    command.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+    let mut process = platform::Process::spawn(command)?;
+    let end = Instant::now() + timeout;
+    let result = loop {
+        if process.exited()? {
+            process.stop()?;
+            break match process.status() {
+                Some(status) if status.success() => Ok(()),
+                Some(status) => Err(io::Error::other(status.to_string())),
+                None => Err(io::Error::other("no exit status")),
+            };
+        }
+        if Instant::now() >= end {
+            process.stop()?;
+            break Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        }
+        thread::sleep(POLL);
+    };
+    let stdout = captured(out);
+    let stderr = captured(err);
+    let printed = if stderr.is_empty() { &stdout } else { &stderr };
+    result.map_err(|error| with_output(error, printed))?;
+    stdout
         .lines()
         .next()
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
-    if version.is_empty() {
-        return Err(io::Error::other("no version reported"));
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| with_output(io::Error::other("no version reported"), &stderr))
+}
+
+fn probe_command(path: &Path) -> io::Result<Command> {
+    let mut command = platform::player_command(path.to_owned())?;
+    command
+        .current_dir(path.parent().ok_or(io::ErrorKind::InvalidInput)?)
+        .env("NoDefaultCurrentDirectoryInExePath", "1");
+    Ok(command)
+}
+
+pub(crate) fn tool_version(path: &Path, timeout: Duration) -> io::Result<String> {
+    let mut command = probe_command(path)?;
+    command.arg("--version").env("DENO_NO_UPDATE_CHECK", "1");
+    if path
+        .file_stem()
+        .is_some_and(|name| name.to_string_lossy().starts_with("yt-dlp"))
+    {
+        command.arg("--ignore-config");
     }
-    Ok(version)
+    probe_text(command, timeout)
+}
+
+pub(crate) fn macos_version() -> io::Result<String> {
+    let mut command = probe_command(Path::new("/usr/bin/sw_vers"))?;
+    command
+        .arg("-productVersion")
+        .env_remove("SYSTEM_VERSION_COMPAT");
+    probe_text(command, SHORT_PROBE)
+}
+
+fn os_version() -> io::Result<String> {
+    match env::consts::OS {
+        "macos" => macos_version(),
+        _ => {
+            #[cfg(unix)]
+            let mut command = {
+                let mut command = probe_command(Path::new("/usr/bin/uname"))?;
+                command.arg("-sr");
+                command
+            };
+            #[cfg(windows)]
+            let mut command = {
+                let mut command = probe_command(&platform::system_directory()?.join("cmd.exe"))?;
+                command.args(["/d", "/c", "ver"]);
+                command
+            };
+            command.env("LC_ALL", "C");
+            probe_text(command, SHORT_PROBE)
+        }
+    }
+}
+
+// A local WAV containing only zero-valued samples. Muting mpv is a second guard.
+fn silence(path: &Path) -> io::Result<()> {
+    const SAMPLES: u32 = 48000;
+    const BYTES: u32 = SAMPLES * 2;
+    let mut file = fs::File::create_new(path)?;
+    file.write_all(b"RIFF")?;
+    file.write_all(&(36 + BYTES).to_le_bytes())?;
+    file.write_all(b"WAVEfmt \x10\0\0\0\x01\0\x01\0")?;
+    file.write_all(&SAMPLES.to_le_bytes())?;
+    file.write_all(&BYTES.to_le_bytes())?;
+    file.write_all(b"\x02\0\x10\0data")?;
+    file.write_all(&BYTES.to_le_bytes())?;
+    file.write_all(&[0; BYTES as usize])
+}
+
+fn wait_for_ipc(
+    endpoint: &platform::Endpoint,
+    process: &platform::Process,
+    end: Instant,
+) -> io::Result<platform::IpcStream> {
+    loop {
+        match endpoint.connect(process) {
+            Ok(stream) => return Ok(stream),
+            Err(error) if process.exited()? => {
+                return Err(io::Error::other(format!(
+                    "mpv exited before IPC connected: {error}"
+                )));
+            }
+            Err(error) if Instant::now() >= end => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("IPC connection timed out: {error}"),
+                ));
+            }
+            Err(_) => thread::sleep(POLL),
+        }
+    }
+}
+
+// Read bounded newline-delimited replies, tolerating partial nonblocking reads.
+fn property(
+    socket: &mut BufReader<platform::IpcStream>,
+    id: u64,
+    name: &str,
+    end: Instant,
+) -> io::Result<Option<String>> {
+    let mut request = json!({"command": ["get_property", name], "request_id": id}).to_string();
+    request.push('\n');
+    socket.get_mut().write_all(request.as_bytes())?;
+    let mut frame = Vec::new();
+    let mut remaining = PROBE_BYTES;
+    loop {
+        if Instant::now() >= end {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("IPC reply for {name} timed out"),
+            ));
+        }
+        // Limit both the frame and all unrelated messages received for this reply.
+        let mut bounded = socket.by_ref().take(remaining);
+        let before = frame.len();
+        let read = bounded.read_until(b'\n', &mut frame);
+        remaining -= (frame.len() - before) as u64;
+        if remaining == 0 {
+            return Err(io::Error::other("IPC reply exceeded output limit"));
+        }
+        match read {
+            Ok(0) => return Err(io::Error::other("mpv closed IPC")),
+            Ok(_) => {
+                let reply: Value = serde_json::from_slice(&frame)?;
+                if reply["request_id"].as_u64() == Some(id) {
+                    return Ok(reply["data"]
+                        .as_str()
+                        .filter(|_| reply["error"] == "success")
+                        .map(str::to_owned));
+                }
+                frame.clear();
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(POLL),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn mpv_checks(path: &Path) -> (io::Result<()>, Option<io::Result<String>>) {
+    let mut audio = None;
+    let ipc = (|| {
+        let endpoint = platform::Endpoint::new()?;
+        let wav = endpoint.dir().join("silence.wav");
+        silence(&wav)?;
+        let (writer, output) = capture()?;
+        let mut command = probe_command(path)?;
+        command
+            .args([
+                "--no-config",
+                "--load-scripts=no",
+                "--ytdl=no",
+                "--input-terminal=no",
+                "--no-video",
+                "--mute=yes",
+                "--volume=0",
+                "--loop-file=inf",
+                "--idle=yes",
+                "--quiet",
+            ])
+            .arg(format!("--input-ipc-server={}", endpoint.path().display()))
+            .arg("--")
+            .arg(&wav)
+            .stdin(Stdio::null())
+            .stdout(writer.try_clone()?)
+            .stderr(writer);
+        let mut process = platform::Process::spawn(command)?;
+        let end = Instant::now() + Duration::from_secs(3);
+        let ipc = (|| {
+            let mut socket = BufReader::new(wait_for_ipc(&endpoint, &process, end)?);
+            property(&mut socket, 1, "mpv-version", end)?
+                .filter(|version| !version.is_empty())
+                .ok_or_else(|| io::Error::other("mpv did not report its version over IPC"))?;
+            audio = Some((|| {
+                let end = Instant::now() + Duration::from_secs(3);
+                for id in 2.. {
+                    if let Some(driver) = property(&mut socket, id, "current-ao", end)? {
+                        return if driver.is_empty() || driver == "null" {
+                            Err(io::Error::other("mpv did not open a real audio output"))
+                        } else {
+                            Ok(driver)
+                        };
+                    }
+                    if Instant::now() >= end || process.exited()? {
+                        break;
+                    }
+                    thread::sleep(POLL);
+                }
+                Err(io::Error::other("mpv did not open an audio output"))
+            })());
+            Ok(())
+        })();
+        let was_exited = process.exited().unwrap_or(false);
+        process.stop()?;
+        let mut output = captured(output);
+        if was_exited && let Some(status) = process.status() {
+            output = format!("{status} {output}");
+        }
+        if let Some(Err(error)) = audio.take_if(|result| result.is_err()) {
+            audio = Some(Err(with_output(error, &output)));
+        }
+        ipc.map_err(|error| with_output(error, &output))
+    })();
+    (ipc, audio)
+}
+
+fn writable(path: &Path) -> io::Result<()> {
+    // Create a throwaway file in the actual folder instead of inspecting mode bits.
+    let mut probe = tempfile::NamedTempFile::new_in(path)?;
+    probe.write_all(b"doctor")?;
+    probe.close()
 }
 
 pub fn doctor(system: bool, report: bool) -> bool {
-    if report {
-        eprintln!("doctor --report is not yet implemented");
-        return false;
-    }
-    println!("groovy-cli {APP_VERSION}");
+    use std::fmt::Write as _;
+    let mut text = format!(
+        "groovy-cli {APP_VERSION}\nOS: {} {} — {}\n",
+        env::consts::OS,
+        env::consts::ARCH,
+        os_version().unwrap_or_else(|error| format!(
+            "version unavailable: {error}; Fix: check system utilities"
+        ))
+    );
+    let (stdin, stdout) = (io::stdin().is_terminal(), io::stdout().is_terminal());
+    let term = env::var("TERM").unwrap_or_else(|_| "unset".into());
+    let _ = writeln!(
+        text,
+        "Terminal: stdin={stdin}, stdout={stdout}, TERM={term}"
+    );
     let mut ready = true;
+    let mut check = |name: &str, result: io::Result<String>, fix: &str, required: bool| match result
+    {
+        Ok(message) => {
+            let _ = writeln!(text, "{name}: {message}");
+        }
+        Err(error) => {
+            ready &= !required;
+            let label = if required { "FAIL" } else { "Warning" };
+            let _ = writeln!(text, "{name}: {label}: {error}. Fix: {fix}");
+        }
+    };
+    check(
+        "Terminal playback",
+        if stdin && stdout {
+            Ok("OK".into())
+        } else {
+            Err(io::Error::other("input or output is redirected"))
+        },
+        "run playback in an interactive terminal",
+        false,
+    );
     for name in PLAYBACK_TOOLS {
-        match locate(name, system) {
-            Some((path, source)) => {
-                let timeout = if name == "yt-dlp" {
-                    tools::YTDLP_VERSION_TIMEOUT
-                } else {
-                    Duration::from_secs(2)
-                };
-                let version = tool_version(&path, timeout).unwrap_or_else(|error| {
-                    ready &= name == "deno"
-                        || (name == "yt-dlp" && error.kind() == io::ErrorKind::TimedOut);
-                    format!("version unavailable: {error}")
-                });
-                println!("{name}: {source} {path:?} — {version}");
+        let fix = format!(
+            "repair or install {name} (`groovy-cli setup` or put a working {name} on PATH)"
+        );
+        let required = name != "deno";
+        let Some((path, source)) = locate(name, system) else {
+            check(name, Err(io::Error::other("missing")), &fix, required);
+            continue;
+        };
+        let timeout = if name == "yt-dlp" {
+            tools::YTDLP_VERSION_TIMEOUT
+        } else {
+            SHORT_PROBE
+        };
+        let version = tool_version(&path, timeout);
+        let usable = version.is_ok();
+        let found = format!("{source} {}", path.display());
+        check(
+            name,
+            version
+                .map(|version| format!("{found} — {version}"))
+                .map_err(|error| {
+                    io::Error::other(format!("{found} — version unavailable: {error}"))
+                }),
+            &fix,
+            required,
+        );
+        if name == "mpv" && usable {
+            let (ipc, audio) = mpv_checks(&path);
+            check(
+                "mpv IPC",
+                ipc.map(|()| "OK".into()),
+                "repair mpv and check that your temporary directory allows local IPC",
+                true,
+            );
+            if let Some(audio) = audio {
+                check(
+                    "Audio output",
+                    audio.map(|driver| format!("OK ({driver})")),
+                    "connect or select a working system audio device and check the audio service",
+                    true,
+                );
             }
-            None => {
-                println!("{name}: missing");
-                ready &= name == "deno";
+        }
+    }
+    let config = config::dir()
+        .ok_or_else(|| io::Error::other("no usable config directory"))
+        .and_then(|dir| {
+            fs::create_dir_all(&dir)?;
+            tools::directory(&dir)?;
+            Ok(dir)
+        });
+    check(
+        "Config/log folder",
+        config.and_then(|dir| {
+            writable(&dir)?;
+            Ok(format!("OK ({})", dir.display()))
+        }),
+        "check permissions and set a writable XDG_CONFIG_HOME (Unix) or APPDATA (Windows)",
+        true,
+    );
+    check(
+        "Tool folder",
+        tools::setup_root().and_then(|dir| {
+            writable(&dir)?;
+            Ok(format!("OK ({})", dir.display()))
+        }),
+        "check permissions and set a writable XDG_DATA_HOME (Unix) or LOCALAPPDATA (Windows)",
+        true,
+    );
+    println!("{}", log::redact_default(text.trim_end()));
+    if report {
+        let _ = write!(text, "\nLog tail:\n{}", log::tail());
+        let path = Path::new("groovy-cli-report.txt");
+        match create_report(path)
+            .and_then(|mut file| file.write_all(log::redact_default(&text).as_bytes()))
+        {
+            Ok(()) => println!(
+                "Wrote {}. Read it before sending it to the maintainer.",
+                path.display()
+            ),
+            Err(error) => {
+                let reason = if error.kind() == io::ErrorKind::AlreadyExists {
+                    "file already exists; move it or choose another directory".to_owned()
+                } else {
+                    format!("{error}; choose a writable directory")
+                };
+                eprintln!("Could not write {}: {reason}", path.display());
+                ready = false;
             }
         }
     }
     ready
+}
+
+#[cfg(unix)]
+fn create_report(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn create_report(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use std::{mem::size_of_val, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Security::{
+            ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid, InitializeAcl,
+            InitializeSecurityDescriptor, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+            SECURITY_DESCRIPTOR, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+            WinCreatorOwnerRightsSid,
+        },
+        Storage::FileSystem::{
+            CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+            GetVolumeInformationByHandleW,
+        },
+    };
+    const FILE_PERSISTENT_ACLS: u32 = 8;
+    let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut sid = [0u32; 17];
+    let mut acl = [0u32; 32];
+    let mut len = size_of_val(&sid) as u32;
+    let sid = sid.as_mut_ptr().cast();
+    let acl_len = size_of_val(&acl) as u32;
+    let acl = acl.as_mut_ptr().cast();
+    let mut sd = SECURITY_DESCRIPTOR::default();
+    let sd = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
+    // SAFETY: Aligned buffers and the descriptor remain live through CreateFileW.
+    // The protected DACL grants read/write only to the owner, not inherited groups.
+    unsafe {
+        if CreateWellKnownSid(WinCreatorOwnerRightsSid, null_mut(), sid, &mut len) == 0
+            || InitializeAcl(acl, acl_len, ACL_REVISION) == 0
+            || AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_READ | GENERIC_WRITE, sid) == 0
+            || InitializeSecurityDescriptor(sd, 1) == 0
+            || SetSecurityDescriptorDacl(sd, 1, acl, 0) == 0
+            || SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let handle = CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let file = fs::File::from_raw_handle(handle);
+        let mut flags = 0;
+        if GetVolumeInformationByHandleW(
+            handle,
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & FILE_PERSISTENT_ACLS == 0 {
+            return Err(io::Error::other(
+                "this filesystem cannot store private permissions",
+            ));
+        }
+        Ok(file)
+    }
 }
 
 fn standalone_dir() -> Option<PathBuf> {
