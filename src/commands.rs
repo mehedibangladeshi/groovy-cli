@@ -36,8 +36,12 @@ fn capture() -> io::Result<(io::PipeWriter, mpsc::Receiver<String>)> {
     let (reader, writer) = io::pipe()?;
     let (send, receive) = mpsc::channel();
     thread::Builder::new().spawn(move || {
+        let mut reader = reader;
         let mut bytes = Vec::new();
-        let _ = reader.take(PROBE_BYTES + 1).read_to_end(&mut bytes);
+        let _ = reader
+            .by_ref()
+            .take(PROBE_BYTES + 1)
+            .read_to_end(&mut bytes);
         if bytes.len() as u64 > PROBE_BYTES {
             // Do not print a cut-off line (which may include a partial secret).
             bytes.truncate(
@@ -48,6 +52,8 @@ fn capture() -> io::Result<(io::PipeWriter, mpsc::Receiver<String>)> {
             );
         }
         let _ = send.send(String::from_utf8_lossy(&bytes).trim().to_owned());
+        // A closed pipe could end the tool with an error of our making.
+        let _ = io::copy(&mut reader, &mut io::sink());
     })?;
     Ok((writer, receive))
 }
@@ -62,8 +68,16 @@ fn with_output(error: io::Error, output: &str) -> io::Error {
     if output.is_empty() {
         error
     } else {
-        io::Error::new(error.kind(), format!("{error}: {output}"))
+        io::Error::new(error.kind(), format!("{error}: {}", log::redact(output)))
     }
+}
+
+// Dropping a probe's process stops it.
+fn check_interrupt() -> io::Result<()> {
+    if platform::shutdown_requested() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+    }
+    Ok(())
 }
 
 fn probe_text(mut command: Command, timeout: Duration) -> io::Result<String> {
@@ -73,6 +87,7 @@ fn probe_text(mut command: Command, timeout: Duration) -> io::Result<String> {
     let mut process = platform::Process::spawn(command)?;
     let end = Instant::now() + timeout;
     let result = loop {
+        check_interrupt()?;
         if process.exited()? {
             process.stop()?;
             break match process.status() {
@@ -170,6 +185,7 @@ fn wait_for_ipc(
     end: Instant,
 ) -> io::Result<platform::IpcStream> {
     loop {
+        check_interrupt()?;
         match endpoint.connect(process) {
             Ok(stream) => return Ok(stream),
             Err(error) if process.exited()? => {
@@ -201,6 +217,7 @@ fn property(
     let mut frame = Vec::new();
     let mut remaining = PROBE_BYTES;
     loop {
+        check_interrupt()?;
         if Instant::now() >= end {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -307,8 +324,33 @@ fn writable(path: &Path) -> io::Result<()> {
     probe.close()
 }
 
+// Whether only group write permission (umask 002) keeps private tools out of the
+// data folder. Playback with system tools still works.
+#[cfg(unix)]
+fn only_shared(root: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let mut folders = root
+        .ancestors()
+        .take(3)
+        .filter_map(|dir| Some((dir, fs::symlink_metadata(dir).ok()?)))
+        .peekable();
+    folders.peek().is_some_and(|(dir, _)| writable(dir).is_ok())
+        && folders.all(|(_, info)| info.is_dir() && info.uid() == uid && info.mode() & 0o002 == 0)
+}
+
+#[cfg(windows)]
+fn only_shared(_: &Path) -> bool {
+    false
+}
+
 pub fn doctor(system: bool, report: bool) -> bool {
     use std::fmt::Write as _;
+    // mpv runs in its own process group: a signal must not leave it behind.
+    if let Err(error) = platform::install_shutdown_handlers() {
+        log::event(&format!("cannot handle signals: {error}"));
+    }
     let mut text = format!(
         "groovy-cli {APP_VERSION}\nOS: {} {} — {}\n",
         env::consts::OS,
@@ -346,6 +388,9 @@ pub fn doctor(system: bool, report: bool) -> bool {
         false,
     );
     for name in PLAYBACK_TOOLS {
+        if platform::shutdown_requested() {
+            break;
+        }
         let fix = format!(
             "repair or install {name} (`groovy-cli setup` or put a working {name} on PATH)"
         );
@@ -385,16 +430,19 @@ pub fn doctor(system: bool, report: bool) -> bool {
                     "Audio output",
                     audio.map(|driver| format!("OK ({driver})")),
                     "connect or select a working system audio device and check the audio service",
-                    true,
+                    false, // A machine without speakers is not broken.
                 );
             }
         }
+    }
+    if platform::shutdown_requested() {
+        eprintln!("Interrupted.");
+        return false;
     }
     let config = config::dir()
         .ok_or_else(|| io::Error::other("no usable config directory"))
         .and_then(|dir| {
             fs::create_dir_all(&dir)?;
-            tools::directory(&dir)?;
             Ok(dir)
         });
     check(
@@ -406,14 +454,20 @@ pub fn doctor(system: bool, report: bool) -> bool {
         "check permissions and set a writable XDG_CONFIG_HOME (Unix) or APPDATA (Windows)",
         true,
     );
+    let root = tools::setup_root();
+    let shared = root.is_err() && matches!(tools::tools_dir(), Ok(Some(dir)) if only_shared(&dir));
     check(
         "Tool folder",
-        tools::setup_root().and_then(|dir| {
+        root.and_then(|dir| {
             writable(&dir)?;
             Ok(format!("OK ({})", dir.display()))
         }),
-        "check permissions and set a writable XDG_DATA_HOME (Unix) or LOCALAPPDATA (Windows)",
-        true,
+        if shared {
+            "remove group write permission (chmod g-w) to use private tools"
+        } else {
+            "check permissions and set a writable XDG_DATA_HOME (Unix) or LOCALAPPDATA (Windows)"
+        },
+        !shared,
     );
     println!("{}", log::redact_default(text.trim_end()));
     if report {
@@ -453,7 +507,7 @@ fn create_report(path: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(windows)]
-fn create_report(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn create_report(path: &Path) -> io::Result<fs::File> {
     use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
     use std::{mem::size_of_val, ptr::null_mut};
     use windows_sys::Win32::{

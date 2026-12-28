@@ -89,15 +89,16 @@ fn doctor_checks_ipc_and_audio_and_waits_for_cold_ytdlp() {
 
 #[cfg(unix)]
 #[test]
-fn doctor_rejects_missing_audio_output() {
+fn doctor_only_warns_without_an_audio_device() {
     let mpv = FAKE_MPV.replace("fixture-audio", "null");
     let result = doctor(mpv.as_bytes(), b"#!/bin/sh\necho fixture\n");
-    assert_eq!(result.status.code(), Some(1));
     let text = String::from_utf8_lossy(&result.stdout);
-    assert!(
-        text.contains("IPC: OK") && text.contains("Audio output: FAIL"),
-        "{text}"
-    );
+    assert!(result.status.success(), "{text}");
+    let audio = text
+        .lines()
+        .find(|l| l.starts_with("Audio output: Warning"));
+    assert!(audio.is_some_and(|line| line.contains("Fix:")), "{text}");
+    assert!(text.contains("IPC: OK"));
 }
 
 #[cfg(unix)]
@@ -113,6 +114,62 @@ fn doctor_rejects_mpv_that_cannot_start_ipc() {
         text.contains("mpv IPC: FAIL") && text.contains("cannot start player"),
         "{text}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_drains_noisy_tools_and_hides_their_secrets() {
+    let noisy = "#!/bin/sh\nset -e\necho 'fixture ready'\n\
+        i=0; while [ $i -lt 3000 ]; do echo 'padding padding padding padding'; i=$((i+1)); done\n";
+    let broken = b"#!/bin/sh\nprintf 'Cookie: SECRET1\\n\\033[2J //u:SECRET2@example.test/x?t=SECRET3\\n' >&2\nexit 5\n";
+    let result = doctor(broken, noisy.as_bytes());
+    let text = String::from_utf8_lossy(&result.stdout);
+    assert!(text.contains(" — fixture ready"), "{text}");
+    assert!(text.contains("//example.test"), "{text}");
+    assert!(!text.contains("SECRET") && !text.contains('\x1b'), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_takes_mpv_with_it_when_interrupted() {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    let mpv = "#!/bin/sh\n[ \"$1\" = --version ] && { echo fixture; exit; }\n\
+        echo $$ > \"$HOME/pid.new\"; /bin/mv \"$HOME/pid.new\" \"$HOME/pid\"\nexec /bin/sleep 20\n";
+    for signal in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mpv");
+        fs::write(&path, mpv).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_groovy-cli"));
+        for name in ["PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+            command.env(name, root.path());
+        }
+        let mut child = command
+            .args(["--system-tools", "doctor"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(root.path().join("pid")) {
+                break pid.trim().parse::<libc::pid_t>().unwrap();
+            }
+            assert!(Instant::now() < deadline, "mpv did not start");
+            thread::sleep(Duration::from_millis(5));
+        };
+        // SAFETY: signals only the child started above, which is not reaped yet.
+        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+        // SAFETY: signal 0 only checks whether the process exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "mpv survived {signal}");
+    }
 }
 
 #[test]

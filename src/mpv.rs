@@ -100,43 +100,9 @@ pub struct Sound {
     pub repeat: Repeat,
 }
 
-// mpv and yt-dlp text. log.rs redacts links that have a scheme; this also hides
-// queries and credentials in what is left, and control characters.
-fn scrub(text: &str) -> String {
-    log::redact(text)
-        .split_inclusive(char::is_whitespace)
-        .map(|piece| {
-            let word = piece.trim_end();
-            let space = &piece[word.len()..];
-            if word.contains("://") {
-                return piece.to_owned();
-            }
-            if let Some((path, query)) = word.split_once('?')
-                && (path.contains('/') || query.contains('='))
-            {
-                return format!("{path}?***{space}");
-            }
-            let lower = word.to_ascii_lowercase();
-            let secret = lower.split_once('=').is_some_and(|(key, _)| {
-                word.contains('&')
-                    || [
-                        "token", "sig", "key", "auth", "pass", "secret", "session", "cookie",
-                    ]
-                    .iter()
-                    .any(|name| key.contains(name))
-            });
-            if secret {
-                format!("***{space}")
-            } else {
-                piece.to_owned()
-            }
-        })
-        .collect()
-}
-
 // One short line for the screen.
 fn brief(text: &str) -> String {
-    let text = scrub(text);
+    let text = log::redact(text);
     let words: Vec<&str> = text.split_whitespace().collect();
     let text = words.join(" ");
     let text = text.strip_prefix("ERROR: ").unwrap_or(&text);
@@ -192,7 +158,7 @@ impl Output {
         let _ = self.closed.recv_timeout(Duration::from_millis(200));
         let text = self.text();
         if !text.is_empty() {
-            log::event(&format!("mpv output: {}", scrub(&text)));
+            log::event(&format!("mpv output: {text}"));
         }
         text
     }
@@ -250,7 +216,7 @@ impl Trouble {
         if line != self.last && self.lines[kind] < ITEM_LINES[kind] && self.total < PLAYER_LINES {
             self.lines[kind] += 1;
             self.total += 1;
-            log::event(&scrub(&line));
+            log::event(&line);
             self.last = line;
         }
     }
@@ -408,7 +374,7 @@ impl Player {
                 .map_err(|e| failed("cannot watch mpv", e))?;
             if exited || Instant::now() >= deadline {
                 log::event(&format!("cannot connect to mpv: {error}"));
-                let _ = process.stop();
+                let stopped = process.stop();
                 let printed = output.last_words();
                 let line = printed.lines().next().unwrap_or_default();
                 let cause = match process.status().filter(|_| exited) {
@@ -420,7 +386,11 @@ impl Player {
                 } else {
                     format!("{cause}: {line}")
                 };
-                return Err(OpenError::Failed(brief(&reason)));
+                let mut reason = brief(&reason);
+                if let Err(error) = stopped {
+                    reason = format!("{reason}; failed to stop mpv: {error}");
+                }
+                return Err(OpenError::Failed(reason));
             }
             thread::sleep(Duration::from_millis(20));
         };
@@ -484,9 +454,10 @@ impl Player {
     }
 
     // Stops mpv and records what it printed.
-    pub fn record_output(&mut self) {
-        let _ = self.process.stop();
+    pub fn record_output(&mut self) -> io::Result<()> {
+        let stopped = self.process.stop();
         self.output.last_words();
+        stopped
     }
 
     pub fn stop(player: &mut Option<Self>) -> io::Result<()> {
@@ -582,10 +553,7 @@ impl Player {
                     if self.trouble.failures < PLAYER_FAILURES {
                         self.trouble.failures += 1;
                         let file = self.trouble.file.as_deref().unwrap_or("no error");
-                        log::event(&format!(
-                            "cannot play item: {reason} (mpv: {})",
-                            scrub(file)
-                        ));
+                        log::event(&format!("cannot play item: {reason} (mpv: {file})"));
                     }
                     event["groovy_reason"] = reason.into();
                 }
@@ -615,13 +583,6 @@ fn encode(bytes: &mut Vec<u8>, command: Value, request_id: u64) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tool_text_loses_secrets_without_a_scheme() {
-        let text = "url: /v/a?sig=S1 //h.test/x?t=S2 access_token=S3 a=1&b=S4 why? k\x1bey=S5";
-        let clean = scrub(text);
-        assert_eq!(clean, "url: /v/a?*** //h.test/x?*** *** *** why? ***");
-    }
 
     #[test]
     fn start_file_keeps_initial_deadline_until_first_load() {

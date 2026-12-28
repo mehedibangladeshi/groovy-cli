@@ -71,6 +71,9 @@ fn secrets_are_never_recorded() {
         play(root.path(), &[flag, song.to_str().unwrap()]);
         play(root.path(), &[flag, "https://example.test/?t=a SPACED"]);
         play(root.path(), &[flag, "example.test/x?t=SCHEMELESS"]);
+        play(root.path(), &[flag, "//u:SLASHES@example.test/p#SLASHES"]);
+        play(root.path(), &[flag, "Authorization: Bearer HEADER"]);
+        play(root.path(), &[flag, "https://example.test/sig/SEGMENT/x"]);
         let text = fs::read_to_string(log(root.path())).unwrap();
         for secret in [
             "alice",
@@ -79,6 +82,9 @@ fn secrets_are_never_recorded() {
             "FRAGMENT",
             "SPACED",
             "SCHEMELESS",
+            "SLASHES",
+            "HEADER",
+            "SEGMENT",
         ] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
@@ -159,6 +165,18 @@ fn links_and_special_files_are_left_alone() {
     play(root.path(), &[]);
     assert_eq!(fs::read(&target).unwrap(), b"keep");
     assert!(!log.with_file_name("log.1").is_symlink());
+
+    // Nor is a file with a second name read or changed.
+    fs::remove_file(&log).unwrap();
+    fs::hard_link(&target, &log).unwrap();
+    cli(root.path())
+        .current_dir(root.path())
+        .args(["doctor", "--report"])
+        .output()
+        .unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+    let report = fs::read_to_string(root.path().join("groovy-cli-report.txt")).unwrap();
+    assert!(report.contains("Log tail:") && !report.contains("keep"));
 
     // A linked app directory is not used, and a FIFO doesn't block.
     let app = log.parent().unwrap();
@@ -258,6 +276,25 @@ fn doctor_explains_unusable_folders() {
             "{text}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_accepts_group_writable_folders() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    for name in ["config/groovy-cli", "data/groovy-cli"] {
+        let path = root.path().join(name);
+        fs::create_dir_all(&path).unwrap();
+        for path in [&path, path.parent().unwrap()] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+    }
+    let output = play(root.path(), &["--system-tools", "doctor"]); // No tools.
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Config/log folder: OK"), "{text}");
+    assert!(text.contains("Tool folder: Warning"), "{text}");
+    assert!(text.contains("chmod g-w"), "{text}");
 }
 
 #[test]

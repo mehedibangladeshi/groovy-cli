@@ -102,7 +102,7 @@ fn handle_panics() {
 // What the user typed. A link's secrets reach past whitespace here, and may
 // follow a link without a scheme.
 fn loggable(text: &str) -> String {
-    if text.contains("://") {
+    if text.contains("//") {
         let link: String = text.chars().filter(|c| !c.is_whitespace()).collect();
         return log::redact(&link);
     }
@@ -941,15 +941,21 @@ fn run(
                         io::ErrorKind::InvalidInput => "Cannot load file; check audio format",
                         io::ErrorKind::InvalidData => "Lost mpv; retry file",
                         _ => {
-                            p.record_output();
-                            return Err(lost_mpv(error));
+                            let lost = lost_mpv(error);
+                            return Err(match p.record_output() {
+                                Ok(()) => lost,
+                                Err(error) => {
+                                    io::Error::other(format!("{lost}; failed to stop mpv: {error}"))
+                                }
+                            });
                         }
                     };
                     let reason = p.reason(&error.to_string());
                     log::event(&format!("{message}: {reason}"));
-                    p.record_output();
+                    let stopped = p.record_output();
                     status.save_position(true);
-                    mpv::Player::stop(&mut player)?;
+                    stopped?;
+                    player = None;
                     status.loaded = false;
                     status.message = message;
                     status.reason = reason;

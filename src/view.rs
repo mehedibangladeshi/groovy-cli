@@ -117,9 +117,9 @@ fn wrap(text: &str, max: usize) -> Vec<String> {
     lines
 }
 
-// Why it failed, and the file that says more. Errors are read in full, but the
+// Why it failed. Errors are read in full, but the
 // reason may not crowd out the rest.
-fn failure(message: &str, reason: &str, width: usize, columns: usize) -> Vec<Line> {
+fn failure(message: &str, reason: &str, width: usize) -> Vec<Line> {
     let room = width.saturating_sub(3).max(2);
     let line = |style, text: String| vec![(style, format!("   {text}"))];
     let mut lines: Vec<Line> = wrap(message, room)
@@ -133,13 +133,19 @@ fn failure(message: &str, reason: &str, width: usize, columns: usize) -> Vec<Lin
         *last = format!("{}…", take(last, room - 1));
     }
     lines.extend(why.into_iter().map(|text| line(PLAIN, text)));
-    if let Some(path) = log::path() {
-        let path = format!("Log: {}", log::redact(&path.to_string_lossy()));
-        // The whole terminal, not just `width`: a path is best unbroken.
-        let path = wrap(&path, columns.saturating_sub(3).max(2));
-        lines.extend(path.into_iter().map(|text| line(DIM, text)));
-    }
     lines
+}
+
+fn log_path(columns: usize) -> Vec<Line> {
+    let Some(path) = log::path() else {
+        return Vec::new();
+    };
+    let path = format!("Log: {}", log::redact(&path.to_string_lossy()));
+    // The whole terminal, not just the text width: a path is best unbroken.
+    wrap(&path, columns.saturating_sub(3).max(2))
+        .into_iter()
+        .map(|text| vec![(DIM, format!("   {text}"))])
+        .collect()
 }
 
 // Drop control characters (titles are untrusted), cut to the width, add color.
@@ -396,7 +402,10 @@ impl Screen<'_> {
             }
             _ => vec![(RED, format!("   Install {} and check PATH", offer.missing))],
         });
-        if !offer.commands.is_empty() && offer.done != Some(true) {
+        // An input error and the log path take the place of the details, which are
+        // always shown before running anything.
+        let error = self.error.filter(|_| !offer.confirm);
+        if error.is_none() && !offer.commands.is_empty() && offer.done != Some(true) {
             lines.push(vec![(PLAIN, "   Command to install:".into())]);
             for argv in &offer.commands {
                 let words: Vec<_> = argv.iter().map(|word| word.to_string_lossy()).collect();
@@ -411,11 +420,12 @@ impl Screen<'_> {
                 }
             }
         }
-        for manual in &offer.manual {
+        for manual in offer.manual.iter().filter(|_| error.is_none()) {
             lines.push(vec![(PLAIN, format!("   {manual}"))]);
         }
-        if let Some(error) = self.error {
-            lines.push(vec![(RED, format!("   {error}"))]);
+        if let Some(error) = error {
+            lines.extend(failure(error, "", width));
+            lines.extend(log_path(columns));
         }
         let mut keys = Vec::new();
         if offer.confirm {
@@ -492,7 +502,12 @@ impl Screen<'_> {
             let right = self.indicators(state, position, width);
             lines.push(Self::header(style, state.into(), right, width));
             match style {
-                RED => lines.extend(failure(detail, &status.reason, width, columns)),
+                // A newer input error below takes the room, and names the log.
+                RED if self.error.is_some() => lines.extend(failure(detail, "", width)),
+                RED => {
+                    lines.extend(failure(detail, &status.reason, width));
+                    lines.extend(log_path(columns));
+                }
                 _ => lines.push(Self::title(detail, width)),
             }
         } else {
@@ -540,7 +555,8 @@ impl Screen<'_> {
             });
         }
         if let Some(error) = self.error {
-            lines.push(vec![(RED, format!("   {error}"))]);
+            lines.extend(failure(error, "", width));
+            lines.extend(log_path(columns));
         }
         if let Some(note) = self.note {
             lines.push(vec![(YELLOW, format!("   {note}"))]);

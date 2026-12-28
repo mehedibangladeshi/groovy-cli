@@ -1213,6 +1213,30 @@ class Terminal(unittest.TestCase):
         self.assertIn('groovy-cli/log', ''.join(line.strip() for line in frame))
         self.quit()
 
+    def test_rejected_input_names_the_log_in_40_by_12(self):
+        self.resize(40, 12)
+        self.fake()
+        (self.root / 'fail').write_text(json.dumps({'file_error': 'loading failed'}))
+        (self.root / 'messages').write_text(json.dumps(
+            [['error', 'ffmpeg', 'No route to host ' + 'and more words ' * 30]]))
+        (self.root / 'a.mp3').write_bytes(MP3_HEADER)
+        (self.root / 'bad.m3u').write_text('missing.mp3\n')
+        self.launch()
+        for first in (None, 'a.mp3'):  # On the Ready screen, then below a failure.
+            if first:
+                self.send(f'l{first}\r')
+                self.expect('No route to host')
+            self.send('lbad.m3u\r')
+            self.expect('Playlist line 1')
+            frame = self.last_frame()
+            self.assertLessEqual(len(frame), 12, frame)
+            self.assertIn('q quit', frame[-1] + frame[-2])
+            self.assertTrue(all(len(line) <= 39 for line in frame), frame)
+            text = ''.join(line.strip() for line in frame)
+            self.assertEqual(text.count('Log:'), 1, frame)
+            self.assertIn('groovy-cli/log', text)
+        self.quit()
+
     def test_failed_queue_item_stays_in_the_log(self):
         self.fake()
         for name in ('a.mp3', 'b.mp3'):

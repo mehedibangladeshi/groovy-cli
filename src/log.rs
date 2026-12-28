@@ -54,8 +54,8 @@ pub fn tail() -> String {
     path().map_or_else(String::new, |path| redact_default(&read_tail(&path)))
 }
 
-/// Removes control characters except line feeds, and the private parts of every
-/// link and path. Pass whole messages: a link cut at its start isn't recognized.
+/// Removes control characters except line feeds, credentials, and the private
+/// parts of every link and path. Pass whole messages: a link cut at its start isn't recognized.
 pub fn redact(text: &str) -> String {
     redact_for(text, DEBUG.load(Ordering::Relaxed), cached_homes())
 }
@@ -94,12 +94,135 @@ fn redact_for(text: &str, debug: bool, homes: &[String]) -> String {
         .map(|c| if c == '\t' { ' ' } else { c })
         .filter(|&c| c == '\n' || !c.is_control())
         .collect();
+    let spaced = |home: &&String| home.contains(char::is_whitespace);
     if !debug {
-        for home in homes {
+        // Below, links end at whitespace, which would leave half of these.
+        for home in homes.iter().filter(spaced) {
             text = hide_home(&text, home);
         }
     }
-    hide_links(&text, debug)
+    let mut out = String::with_capacity(text.len());
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let header = secret_header(line);
+        for piece in line[..header.unwrap_or(line.len())].split_inclusive(char::is_whitespace) {
+            let word = piece.trim_end();
+            out.push_str(&hide_word(word, debug));
+            out.push_str(&piece[word.len()..]);
+        }
+        if header.is_some() {
+            out.push(' ');
+            out.push_str(HIDDEN);
+        }
+    }
+    // After links, whose hosts and paths can look like the home path.
+    if !debug {
+        for home in homes {
+            out = hide_home(&out, home);
+        }
+    }
+    out
+}
+
+// Where the value of a credential header starts; it takes the rest of the line.
+fn secret_header(line: &str) -> Option<usize> {
+    line.match_indices([':', '=']).find_map(|(at, _)| {
+        let name = line[..at].trim_end_matches([' ', '"', '\'', '\\']);
+        let start = name
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+            .map_or(0, |i| {
+                i + name[i..].chars().next().map_or(1, char::len_utf8)
+            });
+        let name = name[start..].to_ascii_lowercase().replace('_', "-");
+        let secret = name.ends_with("authorization")
+            || name.ends_with("cookie")
+            || (name.starts_with("x-") && secret_name(&name));
+        secret.then_some(at + 1)
+    })
+}
+
+fn secret_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "token", "sig", "key", "auth", "pass", "secret", "session", "cookie",
+    ]
+    .iter()
+    .any(|secret| name.contains(secret))
+}
+
+fn hide_word(word: &str, debug: bool) -> String {
+    let link = link_start(word);
+    let plain = &word[..link.unwrap_or(word.len())];
+    if plain
+        .split_once('=')
+        .filter(|(name, _)| !name.contains(['/', '?']))
+        .is_some_and(|(name, _)| plain.contains('&') || secret_name(name))
+    {
+        return HIDDEN.into();
+    }
+    if let Some((path, query)) = word.split_once('?')
+        && path.len() < plain.len()
+        && !query.is_empty()
+        && (path.contains('/') || query.contains('='))
+    {
+        return format!("{}?{HIDDEN}", hide_plain(path));
+    }
+    match link {
+        Some(_) => hide_link(word, debug),
+        None => hide_plain(word),
+    }
+}
+
+// Text without a `//host`: user info and credentials in a path.
+fn hide_plain(word: &str) -> String {
+    let drive = |text: &str| {
+        let text = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+        matches!(text.as_bytes(), [_, b':', b'/' | b'\\', ..])
+    };
+    if let Some((user, rest)) = word.rsplit_once('@')
+        && user.contains(':')
+        && !drive(user)
+    {
+        let rest = rest.split('#').next().unwrap_or_default();
+        return format!("{HIDDEN}@{}", hide_segments(rest));
+    }
+    hide_segments(word)
+}
+
+// Path segments that follow or carry a credential's name, or look like one.
+fn hide_segments(path: &str) -> String {
+    if !path.contains('/') {
+        return path.to_owned();
+    }
+    let mut named = false;
+    let segments: Vec<&str> = path
+        .split('/')
+        .map(|segment| {
+            if segment.is_empty() {
+                return segment;
+            }
+            let has = |test: fn(&char) -> bool| segment.chars().any(|c| test(&c));
+            // This also catches long file names with digits: better than a leak.
+            let opaque = segment.len() >= 32
+                && segment.is_ascii()
+                && has(char::is_ascii_digit)
+                && has(char::is_ascii_alphabetic);
+            let hidden = named
+                || opaque
+                || segment
+                    .split_once('=')
+                    .is_some_and(|(name, _)| secret_name(name));
+            named = !segment.contains('=')
+                && segment
+                    .to_ascii_lowercase()
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|part| matches!(part, "signature" | "sig" | "token" | "key" | "auth"));
+            if hidden { HIDDEN } else { segment }
+        })
+        .collect();
+    segments.join("/")
 }
 
 fn hide_home(text: &str, home: &str) -> String {
@@ -143,25 +266,30 @@ fn strip_home<'a>(text: &'a str, home: &str) -> Option<&'a str> {
     (!rest.starts_with(char::is_alphanumeric)).then_some(rest)
 }
 
+// The `//` before a host, with or without a scheme, but not one inside a path.
+fn link_start(word: &str) -> Option<usize> {
+    word.match_indices("//").map(|(at, _)| at).find(|&at| {
+        !word[..at].ends_with(|c: char| {
+            c.is_alphanumeric() || matches!(c, '/' | '\\' | '.' | '-' | '_' | '~')
+        })
+    })
+}
+
 // Links run up to whitespace: any other character may be part of a secret.
-fn hide_links(text: &str, debug: bool) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        let (before, link) = rest.split_at(at + 3);
-        out.push_str(before);
+fn hide_link(word: &str, debug: bool) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut rest = word;
+    while let Some(at) = link_start(rest) {
+        let link = &rest[at + 2..];
+        out.push_str(&hide_segments(&rest[..at]));
+        out.push_str("//");
         rest = link;
-        let end = link
-            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
-            .unwrap_or(link.len());
-        let authority = &link[..end];
+        let end = link.find(['/', '?', '#']).unwrap_or(link.len());
+        let (authority, after) = link.split_at(end);
         // A link inside a link, as in ytdl://https://…
-        if authority.ends_with(':') && link[end..].starts_with("//") {
+        if authority.ends_with(':') && after.starts_with("//") {
             continue;
         }
-        let stop = link.find(char::is_whitespace).unwrap_or(link.len());
-        rest = &link[stop..];
-        let after = &link[end..stop];
         // With an unescaped delimiter in a password, this is not the host.
         let host = if authority.contains(':') && after.contains('@') {
             None
@@ -169,21 +297,22 @@ fn hide_links(text: &str, debug: bool) -> String {
             host(authority)
         };
         let Some(host) = host else {
-            out.push_str(HIDDEN);
-            continue;
+            return out + HIDDEN;
         };
         out.push_str(host);
         if debug {
             let path = after.split(['?', '#']).next().unwrap_or_default();
-            match path.split_once("://") {
-                Some((path, _)) => {
-                    out.push_str(path);
-                    out.push_str("://");
-                    out.push_str(HIDDEN);
-                }
-                None => out.push_str(path),
+            let (path, nested) = match path.split_once("//") {
+                Some((path, _)) => (path, true),
+                None => (path, false),
+            };
+            out.push_str(&hide_segments(path));
+            if nested {
+                out.push_str("//");
+                out.push_str(HIDDEN);
             }
         }
+        return out;
     }
     out + rest
 }
@@ -232,7 +361,34 @@ fn record(message: &str) -> String {
     record
 }
 
+#[cfg(unix)]
+fn links(_: &File, info: &fs::Metadata) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(info.nlink())
+}
+
+#[cfg(windows)]
+fn links(file: &File, _: &fs::Metadata) -> io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open and info is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks.into())
+}
+
+// ponytail: the folder is checked by path, so whoever can already write to the
+// user's config folder could swap it before this opens the file.
 fn open(path: &Path, write: bool) -> io::Result<File> {
+    // The same private ACL as the report; an existing file is left alone.
+    #[cfg(windows)]
+    if write && fs::symlink_metadata(path).is_err() {
+        let _ = crate::commands::create_report(path);
+    }
     let mut options = File::options();
     options.read(true).append(write).create(write);
     #[cfg(unix)]
@@ -250,8 +406,17 @@ fn open(path: &Path, write: bool) -> io::Result<File> {
     }
     let file = options.open(path)?;
     let info = file.metadata()?;
-    if !info.is_file() || tools::is_reparse(&info) {
+    // A second name could expose it, or be a file this must not change.
+    if !info.is_file() || tools::is_reparse(&info) || links(&file, &info)? > 1 {
         return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        if info.uid() != unsafe { libc::geteuid() } {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
     }
     #[cfg(unix)]
     if write {
@@ -347,6 +512,26 @@ mod tests {
             ("\x1b[1mhttps:\0//u:p\x07q@h.test", "[1mhttps://h.test", "[1mhttps://h.test"),
             ("file:///home/you/a", "file://", "file:///home/you/a"),
             ("://", "://", "://"),
+            // Links without a scheme, but not doubled slashes in a path.
+            ("a //u:p@h.test/x#f b", "a //h.test b", "a //h.test/x b"),
+            ("url='//u:p@h.test/x'", "url='//h.test", "url='//h.test/x'"),
+            ("u:p@h.test/x#f", "***@h.test/x", "***@h.test/x"),
+            ("h.test/x?t=1 x?t=1 why? a/b?", "h.test/x?*** x?*** why? a/b?", "h.test/x?*** x?*** why? a/b?"),
+            ("/a//b/c.mp3 // x", "/a//b/c.mp3 // x", "/a//b/c.mp3 // x"),
+            (r"C:\a:b@c.mp3", r"C:\a:b@c.mp3", r"C:\a:b@c.mp3"),
+            ("access_token=S/S a=1&b=S k\x1bey=S", "*** *** ***", "*** *** ***"),
+            // Not the home path.
+            ("https://home/me?token", "https://home", "https://home/me"),
+            ("//home/me?token=1", "//home", "//home/me"),
+            // Credentials in paths.
+            ("https://h.test/a/sig/S1/b/x_token/S2/c", "https://h.test", "https://h.test/a/sig/***/b/x_token/***/c"),
+            ("https://h.test/v/0123456789abcdef0123456789abcdef/a.ts", "https://h.test", "https://h.test/v/***/a.ts"),
+            ("v/signature/S1/a.ts /v/key=S2/b", "v/signature/***/a.ts /v/***/b", "v/signature/***/a.ts /v/***/b"),
+            // Headers, whatever their form.
+            ("GET Authorization: Bearer S1 S2\nnext", "GET Authorization: ***\nnext", "GET Authorization: ***\nnext"),
+            ("Set-Cookie: a=b; c=d", "Set-Cookie: ***", "Set-Cookie: ***"),
+            (r#"{'x-goog-token' : 'S', "b": 1}"#, "{'x-goog-token' : ***", "{'x-goog-token' : ***"),
+            ("cookies: none", "cookies: none", "cookies: none"),
         ];
         for (text, default, debug) in cases {
             let result = both(text);
@@ -369,6 +554,9 @@ mod tests {
         ] {
             assert_eq!(both(text), [hidden, text]);
         }
+        let homes = ["/home/My Name".to_owned()];
+        let text = redact_for("file:///home/My Name/a /home/My Name/b", false, &homes);
+        assert!(!text.contains("Name"), "{text}");
     }
 
     #[test]
