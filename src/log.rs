@@ -214,11 +214,7 @@ fn hide_segments(path: &str) -> String {
                 || segment
                     .split_once('=')
                     .is_some_and(|(name, _)| secret_name(name));
-            named = !segment.contains('=')
-                && segment
-                    .to_ascii_lowercase()
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|part| matches!(part, "signature" | "sig" | "token" | "key" | "auth"));
+            named = !segment.contains('=') && secret_name(segment);
             if hidden { HIDDEN } else { segment }
         })
         .collect();
@@ -387,7 +383,7 @@ fn open(path: &Path, write: bool) -> io::Result<File> {
     // The same private ACL as the report; an existing file is left alone.
     #[cfg(windows)]
     if write && fs::symlink_metadata(path).is_err() {
-        let _ = crate::commands::create_report(path);
+        crate::commands::create_report(path)?;
     }
     let mut options = File::options();
     options.read(true).append(write).create(write);
