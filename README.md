@@ -30,7 +30,7 @@ On macOS 15+ and Windows, `groovy-cli setup` installs pinned private `mpv`, `yt-
 ## First run
 Run `groovy-cli`, press **L**, then paste a link or file path and press **Enter**. In the player, enter paths literally (no shell quoting or `~` expansion). Or pass a file, link or playlist on the command line: `groovy-cli "my track.wav"`.
 
-`groovy-cli -v` prints the app version. `groovy-cli doctor` reports tool locations and versions.
+`groovy-cli -v` prints the app version. `groovy-cli doctor` checks playback tools and system readiness. For troubleshooting, see [diagnostics](docs/install.md#troubleshooting).
 
 ## Keys
 | Key | Action |

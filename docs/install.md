@@ -168,6 +168,12 @@ The first upgrade from 0.2.0 is a manual reinstall: run the install command abov
 
 For a standalone install, quit the player and run `groovy-cli update --check` to report whether a newer app release is available without installing anything. Run `groovy-cli update` to install it. The update verifies the archive against `SHA256SUMS` from the same release origin; this is not a signature. An app upgrade runs the new version's setup to pick up any changed pins. `update` also attempts to refresh private `yt-dlp` when applicable, even when the app is current. Update system tools with their own package manager or installer. To upgrade a Cargo install, rerun the Cargo install command instead.
 
+## Troubleshooting
+
+Run `groovy-cli doctor` for real checks of the config folder and playback tools, including locations, versions, and any failed checks. Failures explain what to check next and show the diagnostics log path. The app always keeps a small log in its config folder (`log` and `log.1`, 256 KiB total); default-mode redaction hides link details and replaces your home path with `~`. `--debug` or `GROOVY_CLI_DEBUG=1` records more detail, including full paths and link paths (query parts and passwords are still removed). Crashes are logged too.
+
+To create a report in the current folder, run `groovy-cli doctor --report`. Nothing is uploaded; review `groovy-cli-report.txt` carefully before sending it, since redaction is best-effort. Uninstall removes the logs with the other app data.
+
 ## Uninstall
 
 Run `groovy-cli uninstall` for a standalone install. It asks before removing the binary and its private tools and asks separately whether to remove history, minimal mode and volume settings. It leaves `PATH` and system tools alone. Remove a dedicated install directory from `PATH` yourself if you no longer need it.

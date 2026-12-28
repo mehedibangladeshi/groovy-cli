@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-28
+
+### Added
+
+- Always-on, bounded diagnostic logging; `--debug` adds detail, and `doctor` now performs real readiness checks. Use `doctor --report` to write a local report; review it before sharing because redaction is best-effort.
+- Playback failures now show the reason reported by `mpv` or `yt-dlp` and where the log is; crashes are logged too.
+
 ## [0.3.0] - 2026-12-26
 
 ### Changed
@@ -57,6 +64,7 @@ All notable changes to this project are documented here. The format follows
 - Terminal audio player (`groovy-cli`) for web links, local audio files and
   `.m3u` playlists.
 
+[0.4.0]: https://github.com/mehedibangladeshi/groovy-cli/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/mehedibangladeshi/groovy-cli/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/mehedibangladeshi/groovy-cli/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/mehedibangladeshi/groovy-cli/releases/tag/v0.1.0

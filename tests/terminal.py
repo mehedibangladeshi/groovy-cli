@@ -1616,7 +1616,7 @@ class Terminal(unittest.TestCase):
     def test_version_and_doctor(self):
         for flag in ('-v', '--version'):
             done = self.command(flag)
-            self.assertEqual((done.returncode, done.stdout), (0, b'groovy-cli 0.3.0\n'))
+            self.assertEqual((done.returncode, done.stdout), (0, b'groovy-cli 0.4.0\n'))
         missing = self.command('doctor')
         self.assertEqual(missing.returncode, 1)
         self.assertIn(b'mpv: FAIL: missing', missing.stdout)
@@ -1625,7 +1625,7 @@ class Terminal(unittest.TestCase):
         self.tool('deno', 'import time; time.sleep(60)')
         ready = self.command('doctor')
         self.assertEqual(ready.returncode, 0, ready.stderr)
-        for text in (b'groovy-cli 0.3.0', b'mpv fixture', b'extractor fixture', b'system',
+        for text in (b'groovy-cli 0.4.0', b'mpv fixture', b'extractor fixture', b'system',
                      b'timed out', b'mpv IPC: OK', b'Audio output: OK (fixture-audio)'):
             self.assertIn(text, ready.stdout)
 
@@ -1773,7 +1773,7 @@ class Terminal(unittest.TestCase):
         self.addCleanup(server.shutdown)
         base = f'http://127.0.0.1:{server.server_port}'
         latest = repo + '/latest'
-        tag = 'v0.4.0'
+        tag = 'v0.5.0'
         routes[latest] = (302, base + repo + '/tag/' + tag)
         archive = repo + '/download/' + tag + '/' + asset
         sums = repo + '/download/' + tag + '/SHA256SUMS'
@@ -1795,7 +1795,7 @@ class Terminal(unittest.TestCase):
         old = binary.read_bytes()
         check = update('--check')
         self.assertEqual(check.returncode, 0, check.stderr)
-        self.assertIn(b'0.3.0 -> 0.4.0', check.stdout)
+        self.assertIn(b'0.4.0 -> 0.5.0', check.stdout)
         self.assertEqual(requests, [latest])
         self.assertEqual(binary.read_bytes(), old)
         self.assertEqual(list(binary.parent.iterdir()), [binary])

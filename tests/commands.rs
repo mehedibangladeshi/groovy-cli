@@ -180,6 +180,6 @@ fn version_without_a_terminal() {
             .output()
             .unwrap();
         assert!(result.status.success());
-        assert_eq!(result.stdout, b"groovy-cli 0.3.0\n");
+        assert_eq!(result.stdout, b"groovy-cli 0.4.0\n");
     }
 }
