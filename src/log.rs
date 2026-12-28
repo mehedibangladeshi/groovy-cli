@@ -157,7 +157,7 @@ fn hide_word(word: &str, debug: bool) -> String {
     let plain = &word[..link.unwrap_or(word.len())];
     if plain
         .split_once('=')
-        .filter(|(name, _)| !name.contains(['/', '?']))
+        .filter(|(name, _)| !name.contains(['/', '\\', '?']))
         .is_some_and(|(name, _)| plain.contains('&') || secret_name(name))
     {
         return HIDDEN.into();
@@ -193,16 +193,15 @@ fn hide_plain(word: &str) -> String {
 
 // Path segments that follow or carry a credential's name, or look like one.
 fn hide_segments(path: &str) -> String {
-    if !path.contains('/') {
+    let separators = ['/', '\\'];
+    if !path.contains(separators) {
         return path.to_owned();
     }
     let mut named = false;
-    let segments: Vec<&str> = path
-        .split('/')
-        .map(|segment| {
-            if segment.is_empty() {
-                return segment;
-            }
+    let mut out = String::with_capacity(path.len());
+    for piece in path.split_inclusive(separators) {
+        let segment = piece.trim_end_matches(separators);
+        if !segment.is_empty() {
             let has = |test: fn(&char) -> bool| segment.chars().any(|c| test(&c));
             // This also catches long file names with digits: better than a leak.
             let opaque = segment.len() >= 32
@@ -213,12 +212,13 @@ fn hide_segments(path: &str) -> String {
                 || opaque
                 || segment
                     .split_once('=')
-                    .is_some_and(|(name, _)| secret_name(name));
+                    .is_some_and(|(name, _)| segment.contains('&') || secret_name(name));
             named = !segment.contains('=') && secret_name(segment);
-            if hidden { HIDDEN } else { segment }
-        })
-        .collect();
-    segments.join("/")
+            out.push_str(if hidden { HIDDEN } else { segment });
+        }
+        out.push_str(&piece[segment.len()..]);
+    }
+    out
 }
 
 fn hide_home(text: &str, home: &str) -> String {
@@ -535,6 +535,39 @@ mod tests {
             // Logged text is redacted again by its readers.
             assert_eq!(both(&result[0])[0], default);
             assert_eq!(both(&result[1])[1], debug);
+        }
+    }
+
+    #[test]
+    fn windows_paths_have_two_separators() {
+        for (text, default, debug) in [
+            (
+                r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpA1b2C3\home/song.mp3",
+                r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpA1b2C3\home/song.mp3",
+                r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpA1b2C3\home/song.mp3",
+            ),
+            (
+                r"\\?\C:\Users\Me\AppData\Local\groovy-cli\tools\mpv\v0.41.0\mpv.exe",
+                r"\\?\~\AppData\Local\groovy-cli\tools\mpv\v0.41.0\mpv.exe",
+                r"\\?\C:\Users\Me\AppData\Local\groovy-cli\tools\mpv\v0.41.0\mpv.exe",
+            ),
+            (
+                r"C:\Users\Me\sig\S1/a",
+                r"~\sig\***/a",
+                r"C:\Users\Me\sig\***/a",
+            ),
+            (r"v/token\S1\a", r"v/token\***\a", r"v/token\***\a"),
+            (r"v\\key\\S1\\a", r"v\\key\\***\\a", r"v\\key\\***\\a"),
+            (
+                r"v\0123456789abcdef0123456789abcdef\a",
+                r"v\***\a",
+                r"v\***\a",
+            ),
+            (r"C:\auth.d\x=1.mp3", r"C:\auth.d\***", r"C:\auth.d\***"),
+            (r"C:\a\x=1.mp3", r"C:\a\x=1.mp3", r"C:\a\x=1.mp3"),
+            (r"C:\a=1&token=S1", r"C:\***", r"C:\***"),
+        ] {
+            assert_eq!(both(text), [default, debug], "{text}");
         }
     }
 
