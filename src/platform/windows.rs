@@ -9,7 +9,7 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, ExitStatus},
     ptr::{null, null_mut},
     sync::{
         OnceLock,
@@ -771,6 +771,11 @@ impl Process {
             IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut inside)
         })?;
         Ok(inside != 0)
+    }
+
+    /// How the child ended, once stopped.
+    pub fn status(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().ok().flatten()
     }
 
     pub fn stop(&mut self) -> io::Result<()> {

@@ -371,6 +371,8 @@ struct Status {
     playlist: Option<String>,
     // A missing program and how to install it.
     offer: Option<install::Offer>,
+    // Why it failed, in mpv's or yt-dlp's words.
+    reason: String,
     // When the error screen first appeared.
     failed_at: Option<Instant>,
     // Shuffled, and then each queue position's index into `labels`.
@@ -415,6 +417,7 @@ impl Status {
                 self.media = None;
                 self.since = Some(Instant::now());
                 self.message = "";
+                self.reason.clear();
                 self.failed_at = None;
             }
             Some("file-loaded") => self.loaded = true,
@@ -444,6 +447,9 @@ impl Status {
                     }
                     Some("eof") => "Finished",
                     Some("stop" | "redirect") => "",
+                    _ if event["file_error"] == "audio output initialization failed" => {
+                        "Cannot open audio output"
+                    }
                     _ if self.link => "Cannot play link; check URL and yt-dlp",
                     _ => "Cannot play file; check audio format",
                 };
@@ -472,6 +478,9 @@ impl Status {
                 _ => (),
             },
             _ => (),
+        }
+        if let Some(reason) = event["groovy_reason"].as_str() {
+            self.reason = reason.to_owned();
         }
     }
 
@@ -736,11 +745,14 @@ fn main() -> ExitCode {
         return usage();
     }
     start_log(debug);
-    match run(color, minimal, system_tools, source) {
+    match run(color, minimal, system_tools, debug, source) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             log::event(&format!("error: {error}"));
-            diagnostic(format_args!("Error: {error}\n"));
+            let log = log::path().map_or_else(String::new, |path| {
+                format!("Log: {}\n", log::redact(&path.to_string_lossy()))
+            });
+            diagnostic(format_args!("Error: {error}\n{log}"));
             ExitCode::FAILURE
         }
     }
@@ -828,6 +840,7 @@ fn run(
     color: bool,
     minimal_override: bool,
     system_tools: bool,
+    debug: bool,
     source: Option<std::ffi::OsString>,
 ) -> io::Result<()> {
     // Declared first so it outlives the terminal guard; released for installers.
@@ -927,13 +940,19 @@ fn run(
                         }
                         io::ErrorKind::InvalidInput => "Cannot load file; check audio format",
                         io::ErrorKind::InvalidData => "Lost mpv; retry file",
-                        _ => return Err(lost_mpv(error)),
+                        _ => {
+                            p.record_output();
+                            return Err(lost_mpv(error));
+                        }
                     };
-                    log::event(&format!("{message}: {error}"));
+                    let reason = p.reason(&error.to_string());
+                    log::event(&format!("{message}: {reason}"));
+                    p.record_output();
                     status.save_position(true);
                     mpv::Player::stop(&mut player)?;
                     status.loaded = false;
                     status.message = message;
+                    status.reason = reason;
                 }
             }
         }
@@ -974,15 +993,16 @@ fn run(
                             let mpv = tools::resolve("mpv", system_tools).is_none();
                             status.offer = Some(install::Offer::new(mpv, true, system_tools));
                         } else {
-                            match mpv::Player::open(source, system_tools, sound) {
+                            match mpv::Player::open(source, system_tools, sound, debug) {
                                 Ok(p) => player = Some(p),
-                                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                Err(mpv::OpenError::Missing) => {
                                     status.offer =
                                         Some(install::Offer::new(true, false, system_tools));
                                 }
-                                Err(error) => {
-                                    log::event(&format!("cannot start mpv: {error}"));
+                                Err(mpv::OpenError::Failed(reason)) => {
+                                    log::event(&format!("cannot start mpv: {reason}"));
                                     status.message = "Cannot start mpv; check installation";
+                                    status.reason = reason;
                                 }
                             }
                         }

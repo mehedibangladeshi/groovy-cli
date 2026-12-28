@@ -24,6 +24,9 @@ if '--ytdl=yes' in sys.argv:
         stderr=subprocess.DEVNULL)
     Path('extractor.tmp').write_text(str(extractor.pid))
     Path('extractor.tmp').replace('extractor.pid')
+if Path('startup-error').exists():
+    print(Path('startup-error').read_text(), flush=True)
+    sys.exit(3)
 if Path('exit-before-ipc').exists():
     deadline = time.monotonic() + 3
     while not Path('exit-first').exists() and time.monotonic() < deadline:
@@ -43,12 +46,19 @@ position = None
 
 
 def emit(**event):
-    client.sendall((json.dumps(event) + '\n').encode())
+    client.sendall((json.dumps(event, separators=(',', ':')) + '\n').encode())
 
 
 def change(name, data):
     if name in observed:
         emit(event='property-change', name=name, data=data)
+
+
+def log_messages():
+    """The `messages` file: [level, prefix, text] triples, as log-message events."""
+    if Path('messages').exists():
+        for level, prefix, text in json.loads(Path('messages').read_text()):
+            emit(event='log-message', level=level, prefix=prefix, text=text + '\n')
 
 
 def play(index, reason='stop'):
@@ -72,6 +82,17 @@ def play(index, reason='stop'):
         print(json.dumps(played), file=log)
     emit(event='start-file')
     change('playlist-pos', position)
+    if Path('fail').exists():
+        fail = json.loads(Path('fail').read_text())
+        if fail.get('index', index) == index:
+            emit(event='end-file', reason='error', file_error=fail['file_error'])
+            # Like mpv: messages arrive after the events they explain.
+            log_messages()
+            position = None
+            if index + 1 < len(queue):
+                play(index + 1)
+            return
+    log_messages()
     if Path('hold-load').exists():
         change('seekable', True)
         return

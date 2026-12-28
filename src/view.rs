@@ -1,5 +1,5 @@
 //! Full-screen player view: a few lines at the top left, plus an optional queue.
-use super::{Status, clock, history::Entry, install::Offer, mpv::Repeat};
+use super::{Status, clock, history::Entry, install::Offer, log, mpv::Repeat};
 use crossterm::terminal;
 use std::{ops::Range, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
@@ -19,6 +19,7 @@ const WIDTH: usize = 80;
 const READY: &str = "Ready · Groovy CLI";
 const TAGLINE: &str = "   Your CLI, Your audio.";
 const QUEUE_ROWS: usize = 7;
+const REASON_ROWS: usize = 4;
 
 // The 16 ANSI colors follow the user's terminal theme.
 const PLAIN: &str = "";
@@ -90,6 +91,55 @@ fn truncate(text: &str, max: usize) -> String {
     } else {
         format!("{}…", take(text, max - 1))
     }
+}
+
+// Words on lines of at most `max` cells, breaking only words that don't fit one.
+fn wrap(text: &str, max: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        if let Some(line) = lines.last_mut()
+            && cells(line) + 1 + cells(word) <= max
+        {
+            line.push(' ');
+            line.push_str(word);
+            continue;
+        }
+        let mut rest = word;
+        while !rest.is_empty() {
+            let part = take(rest, max);
+            if part.is_empty() {
+                break;
+            }
+            rest = &rest[part.len()..];
+            lines.push(part);
+        }
+    }
+    lines
+}
+
+// Why it failed, and the file that says more. Errors are read in full, but the
+// reason may not crowd out the rest.
+fn failure(message: &str, reason: &str, width: usize, columns: usize) -> Vec<Line> {
+    let room = width.saturating_sub(3).max(2);
+    let line = |style, text: String| vec![(style, format!("   {text}"))];
+    let mut lines: Vec<Line> = wrap(message, room)
+        .into_iter()
+        .map(|text| line(RED, text))
+        .collect();
+    let mut why = wrap(reason, room);
+    if why.len() > REASON_ROWS {
+        why.truncate(REASON_ROWS);
+        let last = &mut why[REASON_ROWS - 1];
+        *last = format!("{}…", take(last, room - 1));
+    }
+    lines.extend(why.into_iter().map(|text| line(PLAIN, text)));
+    if let Some(path) = log::path() {
+        let path = format!("Log: {}", log::redact(&path.to_string_lossy()));
+        // The whole terminal, not just `width`: a path is best unbroken.
+        let path = wrap(&path, columns.saturating_sub(3).max(2));
+        lines.extend(path.into_iter().map(|text| line(DIM, text)));
+    }
+    lines
 }
 
 // Drop control characters (titles are untrusted), cut to the width, add color.
@@ -441,11 +491,10 @@ impl Screen<'_> {
             };
             let right = self.indicators(state, position, width);
             lines.push(Self::header(style, state.into(), right, width));
-            // Errors are sentences to read in full, not titles to shorten.
-            lines.push(match style {
-                RED => vec![(RED, format!("   {detail}"))],
-                _ => Self::title(detail, width),
-            });
+            match style {
+                RED => lines.extend(failure(detail, &status.reason, width, columns)),
+                _ => lines.push(Self::title(detail, width)),
+            }
         } else {
             let buffering = status.loaded && status.cache && !status.paused;
             let mut state = if !status.loaded {

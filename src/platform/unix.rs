@@ -11,7 +11,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, ExitStatus},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -316,6 +316,11 @@ impl Process {
         } else {
             Err(error)
         }
+    }
+
+    /// How the child ended, once stopped.
+    pub fn status(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().ok().flatten()
     }
 
     pub fn stop(&mut self) -> io::Result<()> {

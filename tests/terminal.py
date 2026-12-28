@@ -920,7 +920,8 @@ class Terminal(unittest.TestCase):
         plays = [json.loads(line) for line in (self.root / 'plays').read_text().splitlines()]
         self.assertEqual(plays, [[path.st_dev, path.st_ino] for path in
                                  (first.stat(), original, third.stat(), original)])
-        commands = [cmd for cmd in self.commands() if cmd[0] != 'observe_property']
+        commands = [cmd for cmd in self.commands()
+                    if cmd[0] not in ('observe_property', 'request_log_messages')]
         self.assertEqual([cmd[0] for cmd in commands],
                          ['loadfile'] * 3 + ['playlist-play-index', 'playlist-next', 'playlist-prev'])
         self.assertTrue(all(cmd[2] == 'append' for cmd in commands[:3]))
@@ -935,7 +936,7 @@ class Terminal(unittest.TestCase):
         self.shows('Playing', 'Demo[2J')
         args = json.loads((self.root / 'args').read_text())
         for flag in ['--no-config', '--load-scripts=yes', '--ytdl=yes',
-                     '--ytdl-format=bestaudio/best', '--no-terminal',
+                     '--ytdl-format=bestaudio/best', '--quiet',
                      '--input-terminal=no', '--no-video', '--idle=yes',
                      '--prefetch-playlist=no', '--autoload-files=no',
                      f'--script-opts-append=ytdl_hook-ytdl_path={self.root / "yt-dlp"}']:
@@ -1124,6 +1125,120 @@ class Terminal(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(player, 0)
         self.assert_extractor_exited(extractor)
+        self.quit()
+
+    def log_text(self):
+        return (self.config / 'groovy-cli' / 'log').read_text()
+
+    def assert_reported(self, *reason, secrets=()):
+        """The screen names the log, and the log has the reason and no secrets."""
+        log = self.log_text()
+        for text in reason:
+            self.assertIn(text, log)
+        self.expect('Log: ')
+        self.expect('groovy-cli/log')
+        screen = self.output.decode('utf-8', 'ignore')
+        for secret in secrets:
+            self.assertNotIn(secret, log)
+            self.assertNotIn(secret, screen)
+
+    SECRETS = ('hunter2', 'SECRET1', 'SECRET2', 'SECRET3')
+    TOOL_TEXT = ('\x1b]0;x\x07 https://u:hunter2@media.example.test/a?t=SECRET1 '
+                 'url: /get?sig=SECRET2 token=SECRET3')
+
+    def test_startup_failure_shows_exit_status_and_output(self):
+        (self.root / 'startup-error').write_text('Error parsing option x ' + self.TOOL_TEXT)
+        self.load()
+        self.expect('Cannot start mpv')
+        self.expect('exit status: 3')
+        self.expect('Error parsing option x')
+        self.assert_reported('exit status: 3', 'Error parsing option x', secrets=self.SECRETS)
+        self.assertNotIn(b'\x1b]0;', self.output)
+        self.quit()
+
+    def test_unrunnable_mpv_has_its_own_reason(self):
+        self.fake()
+        (self.root / 'mpv').write_text('#!/nonexistent/interpreter\n')
+        (self.root / 'empty.mp3').touch()
+        self.launch()
+        self.send('lempty.mp3\r')
+        self.expect('cannot run mpv: ')
+        self.assert_reported('cannot run mpv: ')
+        self.assertNotIn(b'i install', self.output)
+        self.quit()
+
+    def test_ytdlp_error_is_shown_without_secrets(self):
+        self.fake()
+        (self.root / 'fail').write_text(json.dumps({'file_error': 'loading failed'}))
+        (self.root / 'messages').write_text(json.dumps(
+            [['error', 'ytdl_hook', 'ERROR: [generic] Private item ' + self.TOOL_TEXT]]))
+        self.launch()
+        self.send(f'l{LINK}\r')
+        self.expect('Cannot play link')
+        self.expect('[generic] Private item')
+        self.assert_reported('[generic] Private item', 'loading failed', secrets=self.SECRETS)
+        self.assertNotIn(b'\x1b]0;', self.output)
+        self.assertIn(['request_log_messages', 'warn'], self.commands())
+        self.quit()
+
+    def test_audio_output_failure_is_named(self):
+        (self.root / 'fail').write_text(
+            json.dumps({'file_error': 'audio output initialization failed'}))
+        self.load(args=('--debug',))
+        self.expect('Cannot open audio output')
+        self.expect('audio output initialization failed')
+        self.assert_reported('audio output initialization failed')
+        self.wait_commands(lambda cmd: cmd == ['request_log_messages', 'info'])
+        self.quit()
+
+    def test_rejected_load_shows_mpv_error(self):
+        (self.root / 'reject').touch()
+        self.load()
+        self.expect('mpv rejected it: command failed')
+        self.assert_reported('mpv rejected it: command failed')
+        self.quit()
+
+    def test_failure_fits_40_by_12(self):
+        self.resize(40, 12)
+        (self.root / 'fail').write_text(json.dumps({'file_error': 'loading failed'}))
+        (self.root / 'messages').write_text(json.dumps(
+            [['error', 'ffmpeg', 'No route to host ' + 'and more words ' * 30]]))
+        self.load()
+        self.expect('No route to host')
+        self.expect('Log:')
+        frame = self.last_frame()
+        self.assertLessEqual(len(frame), 12, frame)
+        self.assertIn('q quit', frame[-1])
+        self.assertTrue(all(len(line) <= 39 for line in frame), frame)
+        self.assertIn('groovy-cli/log', ''.join(line.strip() for line in frame))
+        self.quit()
+
+    def test_failed_queue_item_stays_in_the_log(self):
+        self.fake()
+        for name in ('a.mp3', 'b.mp3'):
+            (self.root / name).write_bytes(MP3_HEADER)
+        (self.root / 'q.m3u').write_text('a.mp3\nb.mp3\n')
+        (self.root / 'fail').write_text(json.dumps({'index': 0, 'file_error': 'first is broken'}))
+        self.launch()
+        self.send('lq.m3u\r')
+        self.shows('Playing', 'b.mp3', '2 of 2')
+        self.assertIn('cannot play item: first is broken', self.log_text())
+        self.quit()
+
+    def test_chatty_mpv_does_not_churn_the_log(self):
+        messages = [['warn', 'ffmpeg', f'noise {i}'] for i in range(500)]
+        messages.append(['error', 'ffmpeg', 'huge ' + 'x' * 70000])
+        messages.append(['error', 'ffmpeg', 'the last error'])
+        (self.root / 'messages').write_text(json.dumps(messages))
+        self.playing()
+        self.send(' ')
+        self.shows('Paused', 'Demo')
+        deadline = time.monotonic() + 4
+        while 'the last error' not in self.log_text() and time.monotonic() < deadline:
+            self.read_for(0.05)
+        log = self.log_text()
+        self.assertIn('the last error', log)
+        self.assertLess(log.count('noise'), 40)
         self.quit()
 
     def test_playlist_accepts_audio_headers_without_extension_match(self):
@@ -1461,7 +1576,7 @@ class Terminal(unittest.TestCase):
         private = data / 'groovy-cli/tools/yt-dlp/2099.01.01/yt-dlp_macos'
         private.parent.mkdir(parents=True)
         private.touch(mode=0o700)
-        self.launch(args=('--minimal', LINK), ready='Cannot start mpv')
+        self.launch(args=('--minimal', LINK), ready='yt-dlp path cannot be passed to mpv')
         self.quit()
         self.assertFalse((self.root / 'pid').exists())
 
