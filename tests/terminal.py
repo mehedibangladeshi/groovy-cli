@@ -381,6 +381,9 @@ class Terminal(unittest.TestCase):
         self.assertEqual(termios.tcgetattr(self.slave), self.before)
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
+        log = (self.config / 'groovy-cli/log').read_text()
+        self.assertRegex(log, r'panic: .*src/main\.rs:\d+:\d+: \| debug panic\n')
+        self.assertIn(f'tool: mpv at {self.root}/mpv', log)
 
     def test_signal_before_the_first_write_does_not_leave(self):
         if sys.platform == 'linux':
@@ -1572,9 +1575,11 @@ class Terminal(unittest.TestCase):
                 else:
                     history.parent.mkdir()
                     history.write_text('fixture')
+                    for log in (history.with_name('log'), history.with_name('log.1')):
+                        log.write_text('fixture')
                     self.assertEqual(self.uninstall_terminal(binary, 'y'), 0, self.output)
                     self.assertFalse(private.exists())
-                    self.assertFalse(history.exists())
+                    self.assertEqual(os.listdir(history.parent), [])
                     self.assertTrue(self.config.is_symlink())
                     self.assertTrue(Path(self.home_env['XDG_DATA_HOME']).is_symlink())
 
@@ -1796,7 +1801,7 @@ class Terminal(unittest.TestCase):
         self.send('\x1b')
         self.expect('Ready')
         self.quit()
-        self.assertFalse(self.config.exists())
+        self.assertEqual(os.listdir(self.marker.parent), ['log'])
 
     def test_narrow_terminal_drops_help_hint_first(self):
         self.resize(20)
@@ -1829,7 +1834,7 @@ class Terminal(unittest.TestCase):
                 self.extra_env['GROOVY_CLI_MINIMAL'] = value
                 self.minimal_shows('on', args)
                 self.quit()
-                self.assertFalse(self.config.exists())
+                self.assertEqual(os.listdir(self.marker.parent), ['log'])
 
     def test_migrates_settings_with_private_permissions(self):
         old = self.config / 'groovy-play'
@@ -1946,7 +1951,9 @@ class Terminal(unittest.TestCase):
         self.launch()
         self.quit()
         self.assertTrue(old.is_symlink())
-        self.assertFalse(new.exists())
+        self.assertEqual(os.listdir(new), ['log'])
+        (new / 'log').unlink()
+        new.rmdir()
         self.assertEqual(legacy.read_text(), '[]')
         old.unlink()
         old.mkdir()
@@ -2275,7 +2282,7 @@ class Terminal(unittest.TestCase):
         self.wait_history([b, link, a])
         self.send('l./a.mp3\r')  # Reopening moves it to the top.
         self.wait_history([a, b, link])
-        self.assertEqual(os.listdir(path.parent), ['history'])
+        self.assertEqual(sorted(os.listdir(path.parent)), ['history', 'log'])
         self.quit()
 
     def test_recent_ignores_failed_and_unstarted_loads(self):
@@ -2294,7 +2301,7 @@ class Terminal(unittest.TestCase):
         self.send('s')
         self.expect('Stopped')
         self.quit()
-        self.assertFalse(self.config.exists())
+        self.assertEqual(os.listdir(self.marker.parent), ['log'])
 
     def test_recent_keeps_ten_and_track_titles_without_controls(self):
         self.fake()
@@ -2405,7 +2412,7 @@ class Terminal(unittest.TestCase):
         self.send('\x1b')
         self.expect('Ready')
         self.quit()
-        self.assertFalse(self.config.exists())
+        self.assertEqual(os.listdir(self.marker.parent), ['log'])
 
     def test_recent_fits_a_small_terminal(self):
         self.seed(*[('playlist', f'{i} ' + 'long name ' * 12, f'{LINK}&n={i}') for i in range(10)])

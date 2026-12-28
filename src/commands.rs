@@ -70,7 +70,11 @@ pub(crate) fn tool_version(path: &Path, timeout: Duration) -> io::Result<String>
     Ok(version)
 }
 
-pub fn doctor(system: bool) -> bool {
+pub fn doctor(system: bool, report: bool) -> bool {
+    if report {
+        eprintln!("doctor --report is not yet implemented");
+        return false;
+    }
     println!("groovy-cli {APP_VERSION}");
     let mut ready = true;
     for name in PLAYBACK_TOOLS {
@@ -336,7 +340,7 @@ fn plan_settings_removal(dir: &Path) -> io::Result<Option<(tools::PathGuard, Vec
     };
     tools::directory(dir)?;
     let mut files = Vec::new();
-    for name in ["history", "minimal", "volume"] {
+    for name in ["history", "minimal", "volume", "log", "log.1"] {
         let file = dir.join(name);
         match fs::symlink_metadata(&file) {
             Ok(info) if info.is_file() && !tools::is_reparse(&info) => files.push(file),
@@ -368,10 +372,12 @@ pub fn uninstall() -> io::Result<()> {
     let settings = config::uninstall_dir()?;
     if let Some(dir) = &settings {
         println!(
-            "History and settings: {:?}, {:?}, {:?}",
+            "History, settings and logs: {:?}, {:?}, {:?}, {:?}, {:?}",
             dir.join("history"),
             dir.join("minimal"),
-            dir.join("volume")
+            dir.join("volume"),
+            dir.join("log"),
+            dir.join("log.1")
         );
     }
     let clear = confirm("Also remove history and settings?")?;

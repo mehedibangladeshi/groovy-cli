@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     path::Path,
     process::ExitCode,
     sync::{
@@ -21,6 +21,7 @@ mod commands;
 mod config;
 mod history;
 mod install;
+mod log;
 mod mpv;
 mod platform;
 mod tools;
@@ -85,7 +86,7 @@ impl Drop for Terminal {
 }
 
 // A panic message printed on the alternate screen would vanish with it.
-fn leave_screen_on_panic() {
+fn handle_panics() {
     let main = thread::current().id();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -93,8 +94,53 @@ fn leave_screen_on_panic() {
             let _ = terminal::disable_raw_mode();
             leave_screen();
         }
+        log::event(&format!("panic: {info}"));
         previous(info);
     }));
+}
+
+// What the user typed. A link's secrets reach past whitespace here, and may
+// follow a link without a scheme.
+fn loggable(text: &str) -> String {
+    if text.contains("://") {
+        let link: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        return log::redact(&link);
+    }
+    text.split('?').next().unwrap_or_default().to_owned()
+}
+
+fn start_log(debug: bool) {
+    log::init(debug);
+    handle_panics();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| loggable(&arg.to_string_lossy()))
+        .collect();
+    let size = if io::stdout().is_terminal() {
+        let (columns, rows) = view::terminal_size();
+        format!("{}x{rows}", columns + 1)
+    } else {
+        "none".into()
+    };
+    log::event(&format!(
+        "start: groovy-cli {} on {} {}; terminal {size}, TERM={}; args: {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::env::var_os("TERM")
+            .unwrap_or_default()
+            .to_string_lossy(),
+        args.join(" "),
+    ));
+}
+
+fn log_tools(system_tools: bool) {
+    for name in ["mpv", "yt-dlp", "deno"] {
+        match tools::resolve(name, system_tools) {
+            Some(path) => log::event(&format!("tool: {name} at {}", path.display())),
+            None => log::event(&format!("tool: {name} missing")),
+        }
+    }
 }
 
 const MAX_PLAYLIST_BYTES: u64 = 64 * 1024;
@@ -570,7 +616,7 @@ impl Status {
     }
 }
 
-const USAGE: &str = "Usage: groovy-cli [--color | --no-color] [--minimal] [--system-tools] [[--] <link|file|m3u>]\n       groovy-cli [-h | --help | -v | --version]\n       groovy-cli setup | doctor | update [--check] | uninstall\n";
+const USAGE: &str = "Usage: groovy-cli [--color | --no-color] [--minimal] [--system-tools] [--debug] [[--] <link|file|m3u>]\n       groovy-cli [-h | --help | -v | --version]\n       groovy-cli setup | doctor [--report] | update [--check] | uninstall\n";
 
 const HELP: &str = "
 Options:
@@ -578,6 +624,7 @@ Options:
   --no-color    no color
   --minimal     minimal mode for this run (or GROOVY_CLI_MINIMAL=1)
   --system-tools  use tools on PATH only (or GROOVY_CLI_SYSTEM_TOOLS=1)
+  --debug       log more, with full paths and links (or GROOVY_CLI_DEBUG=1)
   -h, --help    show this help
   -v, --version show the app version
   --            play a file whose name would be parsed as a command or option
@@ -585,6 +632,7 @@ Options:
 Commands:
   setup         install pinned playback tools where available
   doctor        report playback tool locations and versions
+  doctor --report  write a diagnostics report to share
   update        update the standalone app and private playback tools
   update --check  check for an app update without installing it
   uninstall     remove the standalone app and private tools after confirmation
@@ -616,10 +664,12 @@ fn main() -> ExitCode {
     let mut minimal = std::env::var_os("GROOVY_CLI_MINIMAL").is_some_and(|value| value == "1");
     let mut system_tools =
         std::env::var_os("GROOVY_CLI_SYSTEM_TOOLS").is_some_and(|value| value == "1");
+    let mut debug = std::env::var_os("GROOVY_CLI_DEBUG").is_some_and(|value| value == "1");
     let mut source = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--system-tools") => system_tools = true,
+            Some("--debug") => debug = true,
             Some("--color") => color = true,
             Some("--no-color") => color = false,
             Some("--minimal") => minimal = true,
@@ -637,23 +687,32 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             Some(command @ ("setup" | "doctor" | "update" | "uninstall")) => {
-                let check = match args.next() {
+                let option = match args.next() {
                     None => false,
                     Some(flag) if command == "update" && flag == "--check" => true,
+                    Some(flag) if command == "doctor" && flag == "--report" => true,
                     _ => return usage(),
                 };
                 if args.next().is_some() {
                     return usage();
                 }
+                // The log is among the files to uninstall.
+                if command != "uninstall" {
+                    start_log(debug);
+                }
                 let result = match command {
-                    "doctor" => return ExitCode::from(u8::from(!commands::doctor(system_tools))),
+                    "doctor" => {
+                        let ready = commands::doctor(system_tools, option);
+                        return ExitCode::from(u8::from(!ready));
+                    }
                     "setup" => tools::setup(),
-                    "update" => commands::update(check, system_tools),
+                    "update" => commands::update(option, system_tools),
                     _ => commands::uninstall(),
                 };
                 return match result {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(error) => {
+                        log::event(&format!("{command} failed: {error}"));
                         eprintln!("{command} failed: {error}");
                         ExitCode::FAILURE
                     }
@@ -676,9 +735,11 @@ fn main() -> ExitCode {
     if args.next().is_some() {
         return usage();
     }
+    start_log(debug);
     match run(color, minimal, system_tools, source) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            log::event(&format!("error: {error}"));
             diagnostic(format_args!("Error: {error}\n"));
             ExitCode::FAILURE
         }
@@ -688,9 +749,13 @@ fn main() -> ExitCode {
 type Check = mpsc::Receiver<Result<Checked, String>>;
 
 fn start_check(text: String, preflight: &mut Option<(Check, Instant)>, error: &mut Option<String>) {
+    log::detail(&format!("open: {}", loggable(&text)));
     match check_input(move || input_queue(&text)) {
         Ok(result) => *preflight = Some((result, Instant::now())),
-        Err(_) => *error = Some("Cannot start file check; retry".into()),
+        Err(cause) => {
+            log::event(&format!("cannot start file check: {cause}"));
+            *error = Some("Cannot start file check; retry".into());
+        }
     }
 }
 
@@ -775,7 +840,6 @@ fn run(
     // then reported on the user's screen.
     let mut player: Option<mpv::Player> = None;
     let _terminal = Terminal;
-    leave_screen_on_panic();
     // Native single-line paste arrives as keys; don't enable an emulator
     // mode that needs a reset write after the output queue has filled.
     let mut frame = ENTER.to_vec();
@@ -865,6 +929,7 @@ fn run(
                         io::ErrorKind::InvalidData => "Lost mpv; retry file",
                         _ => return Err(lost_mpv(error)),
                     };
+                    log::event(&format!("{message}: {error}"));
                     status.save_position(true);
                     mpv::Player::stop(&mut player)?;
                     status.loaded = false;
@@ -903,6 +968,7 @@ fn run(
                             stored: position,
                             ..Default::default()
                         };
+                        log_tools(system_tools);
                         // mpv starts without yt-dlp and then can't load the link.
                         if link && tools::resolve("yt-dlp", system_tools).is_none() {
                             let mpv = tools::resolve("mpv", system_tools).is_none();
@@ -914,11 +980,17 @@ fn run(
                                     status.offer =
                                         Some(install::Offer::new(true, false, system_tools));
                                 }
-                                Err(_) => status.message = "Cannot start mpv; check installation",
+                                Err(error) => {
+                                    log::event(&format!("cannot start mpv: {error}"));
+                                    status.message = "Cannot start mpv; check installation";
+                                }
                             }
                         }
                     }
-                    Err(error) => input_error = Some(error),
+                    Err(error) => {
+                        log::event(&format!("input rejected: {error}"));
+                        input_error = Some(error);
+                    }
                 }
             }
         }
